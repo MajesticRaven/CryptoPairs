@@ -1,0 +1,486 @@
+import Foundation
+import Darwin
+
+struct RequestBudget: Codable {
+    var nextRequestAt = Date.distantPast
+    var retryAt = Date.distantPast
+    var backoffSeconds: TimeInterval = 15
+
+    static func retryDate(_ value: String?) -> Date? {
+        guard let value = value?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else { return nil }
+        if value.utf8.allSatisfy({ (48...57).contains($0) }) {
+            // A valid HTTP delay can have more digits than a Double can represent.
+            let now = Date()
+            let delay = TimeInterval(value) ?? .infinity
+            return delay >= Date.distantFuture.timeIntervalSince(now) ? .distantFuture : now.addingTimeInterval(delay)
+        }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss z"
+        return formatter.date(from: value)
+    }
+}
+
+private struct YahooRequestBudget: Codable {
+    static let minimumInterval: TimeInterval = 30 * 60
+    static let cancellationDelay: TimeInterval = 5
+    var nextRequestAt = Date.distantPast
+    var lastRequestAt: Date?
+    var retryAt = Date.distantPast
+    var backoffSeconds = minimumInterval
+    var cancellationRetryAt: Date?
+    var usedCancellationRetry: Bool?
+
+    var availableAt: Date {
+        if let cancellationRetryAt { return max(retryAt, cancellationRetryAt) }
+        // Older versions saved only the end of a one-minute reservation.
+        let lastAttempt = lastRequestAt ?? nextRequestAt.addingTimeInterval(-60)
+        return min(.distantFuture, max(retryAt, nextRequestAt, lastAttempt.addingTimeInterval(Self.minimumInterval)))
+    }
+}
+
+struct SharedSnapshot: Sendable {
+    let settings: AppSettings
+    let catalog: MarketCatalog?
+    let cache: QuoteCache
+    let history: HistoryCache
+    let page: Int
+    let retryAt: Date
+    let yahooNextRequestAt: Date
+}
+
+enum WidgetPageScope: String, Sendable {
+    case medium, large
+
+    var file: String { "page-\(rawValue).json" }
+}
+
+// All access to an instance is serialized by its store's storage.lock. Comparing the
+// exact on-disk bytes also detects replacements made by the other process.
+private final class DecodedFile<Value: Decodable & Sendable>: @unchecked Sendable {
+    var data: Data?
+    var value: Value?
+}
+
+struct SharedStore: Sendable {
+    private let decodedCatalog = DecodedFile<MarketCatalog>()
+    private let decodedHistory = DecodedFile<HistoryCache>()
+    let directory: URL
+
+    init(directory: URL? = nil) throws {
+        if let directory {
+            self.directory = directory
+        } else {
+            guard let groupID = AppIdentity.groupID,
+                  let group = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupID) else {
+                throw PriceError.storageUnavailable
+            }
+            self.directory = group.appendingPathComponent("CryptoPairs", isDirectory: true)
+        }
+        #if os(iOS)
+        let attributes: [FileAttributeKey: Any] = [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
+        #else
+        let attributes: [FileAttributeKey: Any]? = nil
+        #endif
+        try FileManager.default.createDirectory(at: self.directory, withIntermediateDirectories: true, attributes: attributes)
+    }
+
+    func readSettings() throws -> AppSettings {
+        try withLock { try readSettingsFile() }
+    }
+
+    func readSnapshot(includeCatalog: Bool = true, pageScope: WidgetPageScope? = nil) throws -> SharedSnapshot {
+        try withLock {
+            let settings = try readSettingsFile()
+            return SharedSnapshot(
+                settings: settings,
+                catalog: includeCatalog ? try readDerived(MarketCatalog.self, file: "catalog.json", cache: decodedCatalog) : nil,
+                cache: try readQuoteCache(for: settings.pairs),
+                history: try readDerived(HistoryCache.self, file: "history.json", cache: decodedHistory) ?? HistoryCache(),
+                page: try currentPage(scope: pageScope),
+                retryAt: min(try read(RequestBudget.self, file: "request-budget.json")?.retryAt ?? .distantPast, .distantFuture),
+                yahooNextRequestAt: try read(YahooRequestBudget.self, file: "yahoo-budget.json")?.availableAt ?? .distantPast
+            )
+        }
+    }
+
+    func saveSettings(_ settings: AppSettings) throws {
+        try withLock {
+            let previous = try read(AppSettings.self, file: "settings.json") ?? AppSettings()
+            let previousPairs = Set(previous.pairs)
+            if previousPairs == Set(settings.pairs) {
+                if previous != settings { try write(settings, file: "settings.json") }
+                return
+            }
+            if let stored = try readDerived(QuoteCache.self, file: "quotes.json") {
+                // Attach legacy quotes to the pairs they were loaded for before changing IDs or symbols.
+                // This write only removes data already invalid against the committed settings.
+                let current = quoteCache(stored, for: previous.pairs)
+                if current != stored { try write(current, file: "quotes.json") }
+            }
+            try write(settings, file: "settings.json")
+            // History belongs to markets. Trimming it is optional once the new list is committed.
+            try? trimHistory(for: settings.pairs)
+        }
+    }
+
+    private func trimHistory(for pairs: [TrackedPair]) throws {
+        guard let catalog = try readDerived(MarketCatalog.self, file: "catalog.json", cache: decodedCatalog) else { return }
+        let marketIDs = Set(catalog.uniqueMarketIDs(for: pairs))
+        var history = try readDerived(HistoryCache.self, file: "history.json", cache: decodedHistory) ?? HistoryCache()
+        let retained = history.markets.filter { marketIDs.contains($0.key) }
+        guard retained.count != history.markets.count else { return }
+        history.markets = retained
+        try write(history, file: "history.json")
+    }
+
+    func readCatalog() throws -> MarketCatalog? {
+        try withLock { try readDerived(MarketCatalog.self, file: "catalog.json", cache: decodedCatalog) }
+    }
+
+    func saveCatalog(_ catalog: MarketCatalog) throws {
+        try withLock { try write(catalog, file: "catalog.json") }
+    }
+
+    func readCache() throws -> QuoteCache {
+        try withLock { try readQuoteCache(for: readSettingsFile().pairs) }
+    }
+
+    private func readQuoteCache(for pairs: [TrackedPair]) throws -> QuoteCache {
+        quoteCache(try readDerived(QuoteCache.self, file: "quotes.json") ?? QuoteCache(), for: pairs)
+    }
+
+    private func quoteCache(_ stored: QuoteCache, for pairs: [TrackedPair]) -> QuoteCache {
+        var cache = stored
+        let previous = Set(stored.pairs ?? pairs)
+        let current = Set(pairs)
+        let validIDs = Set(previous.intersection(current).map { $0.id.uuidString })
+        if cache.vanguardQuote == nil {
+            cache.vanguardQuote = previous.filter(\.isVanguard).compactMap { stored.quotes[$0.id.uuidString] }
+                .filter { $0.marketAt != nil }
+                .max { $0.receivedAt < $1.receivedAt }
+        }
+        cache.quotes = stored.quotes.filter { validIDs.contains($0.key) }
+        cache.errors = stored.errors.filter { validIDs.contains($0.key) }
+        if previous.filter({ !$0.isYahooMarket }) != current.filter({ !$0.isYahooMarket }) {
+            cache.message = nil
+        }
+        if let quote = cache.vanguardQuote {
+            for pair in pairs where pair.isVanguard && cache.quotes[pair.id.uuidString] == nil {
+                cache.quotes[pair.id.uuidString] = quote
+            }
+        }
+        cache.pairs = pairs
+        return cache
+    }
+
+    func readHistory() throws -> HistoryCache {
+        try withLock { try readDerived(HistoryCache.self, file: "history.json", cache: decodedHistory) ?? HistoryCache() }
+    }
+
+    func saveHistory(_ history: MarketHistory, for marketID: String) throws {
+        try withLock {
+            let settings = try read(AppSettings.self, file: "settings.json") ?? AppSettings()
+            let catalog = try readDerived(MarketCatalog.self, file: "catalog.json", cache: decodedCatalog)
+            guard catalog?.uniqueMarketIDs(for: settings.pairs).contains(marketID) == true else { return }
+            var cache = try readDerived(HistoryCache.self, file: "history.json", cache: decodedHistory) ?? HistoryCache()
+            if let previous = cache.markets[marketID], previous.fetchedAt > history.fetchedAt { return }
+            cache.markets[marketID] = history
+            try write(cache, file: "history.json")
+        }
+    }
+
+    func saveQuotes(_ quotes: [String: Quote], for expectedPairs: [TrackedPair], errors: [String: LocalizedMessage], message: LocalizedMessage?, attemptedAt: Date, updateMessage: Bool = true) throws {
+        try withLock {
+            let settings = try read(AppSettings.self, file: "settings.json") ?? AppSettings()
+            var cache = try readQuoteCache(for: settings.pairs)
+            let expected = Set(expectedPairs)
+            let matching = settings.pairs.filter { expected.contains($0) }
+            let pairIDs = Set(matching.map { $0.id.uuidString })
+            let vanguardIDs = Set(matching.filter(\.isVanguard).map { $0.id.uuidString })
+            guard !pairIDs.isEmpty else { return }
+            var quoteErrors = errors
+            for (id, quote) in quotes where pairIDs.contains(id) {
+                let previous = cache.quotes[id]
+                if let previous, previous.receivedAt >= quote.receivedAt { continue }
+                if let oldMarketAt = previous?.marketAt, let marketAt = quote.marketAt, marketAt < oldMarketAt {
+                    quoteErrors[id] = LocalizedMessage("error.olderQuote")
+                    continue
+                }
+                let updated = Quote(
+                    value: quote.value,
+                    receivedAt: quote.receivedAt,
+                    isCalculated: quote.isCalculated,
+                    previousValue: previous?.matches(isCalculated: quote.isCalculated, marketIDs: quote.marketIDs) == true
+                        ? previous?.value : nil,
+                    marketAt: quote.marketAt,
+                    marketIDs: quote.marketIDs
+                )
+                cache.quotes[id] = updated
+                if vanguardIDs.contains(id), updated.marketAt != nil { cache.vanguardQuote = updated }
+            }
+            cache.errors = cache.errors.filter { !pairIDs.contains($0.key) }
+            for (id, error) in quoteErrors where pairIDs.contains(id) { cache.errors[id] = error }
+            if updateMessage, expectedPairs.count == pairIDs.count { cache.message = message }
+            cache.lastAttempt = max(cache.lastAttempt ?? .distantPast, attemptedAt)
+            try write(cache, file: "quotes.json")
+        }
+    }
+
+    func readPage() throws -> Int {
+        try withLock { try readDerived(Int.self, file: "page.json") ?? 0 }
+    }
+
+    func reserveYahooRequest() throws -> Bool {
+        try withLock {
+            try Task.checkCancellation()
+            var budget = try read(YahooRequestBudget.self, file: "yahoo-budget.json") ?? YahooRequestBudget()
+            let now = Date()
+            guard budget.availableAt <= now else { return false }
+            if budget.cancellationRetryAt == nil { budget.usedCancellationRetry = nil }
+            budget.lastRequestAt = now
+            budget.nextRequestAt = now.addingTimeInterval(YahooRequestBudget.minimumInterval)
+            budget.cancellationRetryAt = nil
+            try write(budget, file: "yahoo-budget.json")
+            return true
+        }
+    }
+
+    func recordYahooCancellation() throws -> Bool {
+        try withLock {
+            let settings = try read(AppSettings.self, file: "settings.json") ?? AppSettings()
+            guard try readQuoteCache(for: settings.pairs).vanguardQuote == nil else { return false }
+            var budget = try read(YahooRequestBudget.self, file: "yahoo-budget.json") ?? YahooRequestBudget()
+            if budget.usedCancellationRetry != true {
+                budget.usedCancellationRetry = true
+                budget.cancellationRetryAt = Date().addingTimeInterval(YahooRequestBudget.cancellationDelay)
+                try write(budget, file: "yahoo-budget.json")
+            }
+            return true
+        }
+    }
+
+    func recordYahooFailure(retryAt requestedDate: Date? = nil) throws -> Date {
+        try withLock {
+            var budget = try read(YahooRequestBudget.self, file: "yahoo-budget.json") ?? YahooRequestBudget()
+            let backoff = max(YahooRequestBudget.minimumInterval, budget.backoffSeconds)
+            let retryAt = max(min(requestedDate ?? .distantPast, .distantFuture), Date().addingTimeInterval(backoff))
+            budget.retryAt = min(.distantFuture, max(budget.retryAt, retryAt))
+            budget.backoffSeconds = min(3600, backoff * 2)
+            budget.usedCancellationRetry = nil
+            budget.cancellationRetryAt = nil
+            try write(budget, file: "yahoo-budget.json")
+            return budget.retryAt
+        }
+    }
+
+    func recordYahooSuccess() throws {
+        try withLock {
+            var budget = try read(YahooRequestBudget.self, file: "yahoo-budget.json") ?? YahooRequestBudget()
+            budget.retryAt = .distantPast
+            budget.backoffSeconds = YahooRequestBudget.minimumInterval
+            budget.usedCancellationRetry = nil
+            budget.cancellationRetryAt = nil
+            try write(budget, file: "yahoo-budget.json")
+        }
+    }
+
+    func movePage(delta: Int, pageCount: Int) throws {
+        try withLock { try advancePage(delta: delta, count: max(1, pageCount), scope: nil) }
+    }
+
+    func movePage(delta: Int, rowsPerPage: Int, scope: WidgetPageScope?) throws {
+        try withLock {
+            let rows = min(max(rowsPerPage, 1), 6)
+            let pairCount = try readSettingsFile().pairs.count
+            let count = pairCount == 0 ? 1 : 1 + (pairCount - 1) / rows
+            try advancePage(delta: delta.signum(), count: count, scope: scope)
+        }
+    }
+
+    private func currentPage(scope: WidgetPageScope?) throws -> Int {
+        if let scope, let page = try readDerived(Int.self, file: scope.file) { return page }
+        return try readDerived(Int.self, file: "page.json") ?? 0
+    }
+
+    private func advancePage(delta: Int, count: Int, scope: WidgetPageScope?) throws {
+        let page = min(max(0, try currentPage(scope: scope)), count - 1)
+        let step = delta % count
+        // Reduce before addition so even a migrated extreme index cannot overflow.
+        let next: Int
+        if step >= 0 {
+            next = page >= count - step ? page - (count - step) : page + step
+        } else {
+            next = page >= -step ? page + step : count + (page + step)
+        }
+        try write(next, file: scope?.file ?? "page.json")
+    }
+
+    func reserveRequest() async throws {
+        while true {
+            try Task.checkCancellation()
+            let delay: TimeInterval = try withLock {
+                var budget = try read(RequestBudget.self, file: "request-budget.json") ?? RequestBudget()
+                let now = Date()
+                if budget.retryAt > now { throw PriceError.rateLimited(min(budget.retryAt, .distantFuture)) }
+                // Only the server's retryAt can impose a long wait. A clock adjustment
+                // must not turn a two-second local reservation into a permanent delay.
+                if budget.nextRequestAt > now.addingTimeInterval(2) {
+                    budget.nextRequestAt = now.addingTimeInterval(2)
+                    try write(budget, file: "request-budget.json")
+                }
+                let wait = budget.nextRequestAt.timeIntervalSince(now)
+                if wait > 0 { return wait }
+                budget.nextRequestAt = now.addingTimeInterval(2)
+                try write(budget, file: "request-budget.json")
+                return 0
+            }
+            if delay == 0 { return }
+            try await Task.sleep(for: .seconds(delay))
+        }
+    }
+
+    func recordRateLimit(retryAt requestedDate: Date?) throws -> Date {
+        try withLock {
+            var budget = try read(RequestBudget.self, file: "request-budget.json") ?? RequestBudget()
+            let retryAt = max(min(requestedDate ?? .distantPast, .distantFuture), Date().addingTimeInterval(budget.backoffSeconds))
+            budget.retryAt = min(.distantFuture, max(budget.retryAt, retryAt))
+            budget.backoffSeconds = min(120, budget.backoffSeconds * 2)
+            try write(budget, file: "request-budget.json")
+            return budget.retryAt
+        }
+    }
+
+    func recordRequestSuccess() throws {
+        try withLock {
+            var budget = try read(RequestBudget.self, file: "request-budget.json") ?? RequestBudget()
+            guard budget.retryAt != .distantPast || budget.backoffSeconds != 15 else { return }
+            budget.retryAt = .distantPast
+            budget.backoffSeconds = 15
+            try write(budget, file: "request-budget.json")
+        }
+    }
+
+    func beginRefresh() throws -> Int32? {
+        let descriptor = try openLock(file: "refresh.lock")
+        if flock(descriptor, LOCK_EX | LOCK_NB) == 0 { return descriptor }
+        let code = errno
+        close(descriptor)
+        if code == EWOULDBLOCK { return nil }
+        throw NSError(domain: NSPOSIXErrorDomain, code: Int(code))
+    }
+
+    func endRefresh(_ descriptor: Int32) {
+        flock(descriptor, LOCK_UN)
+        close(descriptor)
+    }
+
+    // A widget that waited for the lease can reuse a finished full refresh.
+    // An interrupted refresh or a Yahoo-only tick still needs a regular update.
+    func completedFullRefresh(_ descriptor: Int32) -> Bool {
+        var value: UInt8 = 0
+        return pread(descriptor, &value, 1, 0) == 1 && value == 1
+    }
+
+    func setCompletedFullRefresh(_ completed: Bool, descriptor: Int32) throws {
+        var value: UInt8 = completed ? 1 : 0
+        guard pwrite(descriptor, &value, 1, 0) == 1 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+    }
+
+    private func readSettingsFile() throws -> AppSettings {
+        var settings = try read(AppSettings.self, file: "settings.json") ?? AppSettings()
+        var changed = false
+        if settings.yahooETFAdded != true {
+            if !settings.pairs.contains(where: \.isYahooMarket) {
+                var fund = TrackedPair.vanguard
+                if settings.pairs.contains(where: { $0.id == fund.id }) { fund.id = UUID() }
+                settings.pairs.insert(fund, at: min(3, settings.pairs.count))
+            }
+            settings.yahooETFAdded = true
+            changed = true
+        }
+        var seen: Set<UUID> = []
+        var ambiguous: Set<String> = []
+        for index in settings.pairs.indices {
+            let id = settings.pairs[index].id
+            if !seen.insert(id).inserted {
+                ambiguous.insert(id.uuidString)
+                let replacement = UUID()
+                settings.pairs[index].id = replacement
+                seen.insert(replacement)
+                changed = true
+            }
+        }
+        if !ambiguous.isEmpty, var cache = try readDerived(QuoteCache.self, file: "quotes.json") {
+            // A cached value shared by two different rows cannot be attributed to either safely.
+            cache.quotes = cache.quotes.filter { !ambiguous.contains($0.key) }
+            cache.errors = cache.errors.filter { !ambiguous.contains($0.key) }
+            try write(cache, file: "quotes.json")
+        }
+        if changed { try write(settings, file: "settings.json") }
+        return settings
+    }
+
+    private func withLock<T>(_ body: () throws -> T) throws -> T {
+        let descriptor = try openLock(file: "storage.lock")
+        defer { close(descriptor) }
+        guard flock(descriptor, LOCK_EX) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        defer { flock(descriptor, LOCK_UN) }
+        return try body()
+    }
+
+    private func openLock(file: String) throws -> Int32 {
+        let descriptor = open(directory.appendingPathComponent(file).path, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
+        guard descriptor >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        return descriptor
+    }
+
+    // These files can be reconstructed; settings and provider rate limits must retain their errors.
+    private func readDerived<T: Decodable & Sendable>(_ type: T.Type, file: String, cache: DecodedFile<T>? = nil) throws -> T? {
+        let data = try fileData(file)
+        if let cache, cache.data == data { return cache.value }
+        let value: T?
+        do {
+            value = try data.map { try decode(type, from: $0) }
+        } catch is DecodingError {
+            value = nil
+        }
+        cache?.data = data
+        cache?.value = value
+        return value
+    }
+
+    private func fileData(_ file: String) throws -> Data? {
+        do {
+            return try Data(contentsOf: directory.appendingPathComponent(file))
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return nil
+        }
+    }
+
+    private func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .millisecondsSince1970
+        return try decoder.decode(type, from: data)
+    }
+
+    private func read<T: Decodable>(_ type: T.Type, file: String) throws -> T? {
+        try fileData(file).map { try decode(type, from: $0) }
+    }
+
+    private func write<T: Encodable>(_ value: T, file: String) throws {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .millisecondsSince1970
+        let data = try encoder.encode(value)
+        #if os(iOS)
+        try data.write(to: directory.appendingPathComponent(file), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        #else
+        try data.write(to: directory.appendingPathComponent(file), options: .atomic)
+        #endif
+    }
+}

@@ -1,0 +1,4 @@
+#include "../.env.example"
+#include? "../.env"
+
+DEVELOPMENT_TEAM = $(CRYPTOPAIRS_TEAM_ID)

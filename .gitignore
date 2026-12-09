@@ -1,0 +1,37 @@
+# macOS and Xcode user state
+.DS_Store
+xcuserdata/
+*.xcuserstate
+*.xccheckout
+*.xcscmblueprint
+
+# Build directories and caches
+build/
+dist/
+Prebuilt/
+DerivedData/
+.build/
+/.swiftpm/xcode/
+/.swiftpm/configuration/
+
+# Compiled products, archives, and test results
+*.app/
+*.appex/
+*.dSYM/
+*.dSYM.zip
+*.xcarchive/
+*.xcresult/
+*.ipa
+*.pkg
+*.dmg
+*.o
+
+# Local signing and environment files
+*.mobileprovision
+*.provisionprofile
+*.p12
+*.pfx
+*.p8
+.env
+.env.*
+!.env.example
