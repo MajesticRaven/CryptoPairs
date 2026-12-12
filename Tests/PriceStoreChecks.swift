@@ -5,21 +5,34 @@ private final class QuoteFixture: URLProtocol, @unchecked Sendable {
     private final class Counts: @unchecked Sendable {
         let lock = NSLock()
         var tickers = 0
+        var histories: [String] = []
     }
 
     private static let counts = Counts()
     static var tickerCount: Int { counts.lock.withLock { counts.tickers } }
+    static var histories: [String] { counts.lock.withLock { counts.histories } }
 
     override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "api.kraken.com" }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
         let url = request.url!
-        precondition(url.lastPathComponent == "Ticker", "Unexpected network request: \(url)")
-        Self.counts.lock.withLock { Self.counts.tickers += 1 }
+        let body: String
+        switch url.lastPathComponent {
+        case "Ticker":
+            Self.counts.lock.withLock { Self.counts.tickers += 1 }
+            body = #"{"error":[],"result":{"ETHUSD":{"c":["2500"]},"NEARUSD":{"c":["5"]}}}"#
+        case "OHLC":
+            let pair = URLComponents(url: url, resolvingAgainstBaseURL: false)!.queryItems!.first { $0.name == "pair" }!.value!
+            Self.counts.lock.withLock { Self.counts.histories.append(pair) }
+            let now = Int(Date().timeIntervalSince1970) / 300 * 300
+            body = #"{"error":[],"result":{"\#(pair)":[[\#(now - 300),"5","5","5","5"],[\#(now),"5","5","5","5"]]}}"#
+        default:
+            preconditionFailure("Unexpected network request: \(url)")
+        }
         let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Data(#"{"error":[],"result":{"ETHUSD":{"c":["2500"]}}}"#.utf8))
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
         client?.urlProtocolDidFinishLoading(self)
     }
 
@@ -172,7 +185,42 @@ private struct PriceStoreChecks {
         precondition(error != nil && !store.isReady && store.settings.refreshInterval == 0)
         try await checkCommittedSettingsReadFailure()
         try await checkYahooRecovery()
-        print("Passed nonblocking activation and writes, cancellation, chart reuse, queued edits, I/O failure, and Yahoo recovery.")
+        try await checkProgressAndPolling()
+        print("Passed activation, writes, cancellation, chart reuse, early prices, polling, I/O failure and Yahoo recovery.")
+    }
+
+    @MainActor
+    private static func checkProgressAndPolling() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let files = try SharedStore(directory: dir)
+        let pairs = ["ETH", "NEAR"].map { TrackedPair(base: $0, quote: "USD") }
+        let markets = pairs.map { Market(id: $0.base + "USD", base: $0.base, quote: "USD", requestName: $0.base + "USD") }
+        try files.saveSettings(AppSettings(pairs: pairs, refreshInterval: 0))
+        try files.saveCatalog(MarketCatalog(fetchedAt: Date(), markets: markets))
+        let before = QuoteFixture.tickerCount
+        var store: PriceStore? = PriceStore(directory: dir)
+        weak let released = store
+        store?.setActive(true)
+        try await waitFor { store?.cache.quotes.count == 2 }
+        precondition(store?.isRefreshing == true && store?.history.markets.isEmpty == true,
+                     "Ticker results must be visible while waiting for the first OHLC request")
+        try await waitFor { store?.isRefreshing == false }
+        let initialCache = store?.cache
+        precondition(store?.marketCount == 2 && QuoteFixture.histories == ["ETHUSD"])
+        await store?.refreshHistory(for: pairs[1], ifNeeded: true)
+        precondition(QuoteFixture.histories == ["ETHUSD", "NEARUSD"] && store?.history.markets.count == 2)
+        precondition(store?.cache == initialCache && QuoteFixture.tickerCount == before + 1,
+                     "Loading candles must not request prices or reset the movement baseline")
+        let error = await store?.setRefreshInterval(5)
+        precondition(error == nil)
+        if store?.isLowPowerMode == false {
+            try await waitFor { QuoteFixture.tickerCount == before + 2 && store?.isRefreshing == false }
+            precondition(QuoteFixture.histories.count == 2)
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        store = nil
+        try await waitFor { released == nil }
     }
 
     @MainActor

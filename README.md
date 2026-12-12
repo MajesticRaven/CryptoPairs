@@ -39,6 +39,10 @@ The October 8, 2026 build was installed on an iPhone 15 Pro Max using a profile 
 
 The app cancels polling and any in-flight app refresh when it becomes inactive. It checks prices when you return, even with periodic refresh disabled.
 
+Kraken prices appear as soon as the ticker batch is saved, while the app finishes loading history or waiting for Yahoo. Opening a chart for a priced pair requests only missing or stale candles. It keeps the price, its comparison baseline, and the next automatic price check intact. The detail screen's refresh button still checks prices. With only VWCE in the list, the main screen shows the next eligible Yahoo check while manual refresh is unavailable.
+
+The app and widget share a lock for refresh cycles. If a separate process holds it, the app waits up to 30 seconds and the widget up to 8 seconds. These limits apply only to acquiring the lock. The app keeps the watchlist available and the widget reloads any prices already saved by the other process.
+
 The widget reads the shared cache. If storage is temporarily unavailable, such as before the first unlock, WidgetKit can retry in 30 minutes. The medium and large widgets remember their pages independently. Manual refresh and watchlist changes request a widget reload immediately. Periodic app refresh writes to the cache, then requests one widget reload when the app leaves the foreground. This reduces widget extension work at short polling intervals. The widget refresh button performs a one-off refresh and restores a missing Kraken catalog. Changing pages uses cached data. Widget refresh timing is managed by WidgetKit.
 
 The app stores the previous successful price alongside the current price under a shared file lock. It compares values at full `Decimal` precision before formatting. Errors, repeated writes with the same timestamp, and late responses preserve the last recorded direction. The old cache format remains readable, and changing a pair clears its comparison baseline. Color updates use the existing quotes and refresh schedule. iOS may adjust widget colors in tinted and clear appearances. Arrows and VoiceOver also convey direction.
@@ -53,7 +57,7 @@ Current-price requests are batched by unique underlying market, with up to 50 ma
 
 The app loads five-minute history from Kraken's public OHLC endpoint. Each point uses the close time of a completed candle. The first request covers one day. Once the cache covers the start of the window, subsequent requests overlap the cache to account for recent price corrections. Each underlying market needs its own request. Cached history is reused for five minutes, and a normal cycle refreshes at most one stale market. Opening a chart reuses fresh history or loads up to two underlying markets for the selected pair, including when automatic refresh is off. History ordinarily loads after current prices are saved. An open chart can still refresh history when the current-price request fails without a provider-wide limit. All requests share the same limiter. If OHLC fails or returns no completed candles, the existing history remains visible and the app waits at least two minutes before retrying. History refresh uses the existing refresh cycle.
 
-Inverse and calculated charts use `Decimal` and align points by timestamp. The chart appends a live quote to the five-minute history when the gap is small and breaks the line across gaps longer than ten minutes. It estimates the price at the start of the 24-hour window by interpolating between adjacent five-minute points, so the change is marked with `≈`. The percentage is hidden if the beginning is missing or the end is stale. The detail screen shows separate check times for the current price and history. Before history loads, the app shows a loading state and the widget displays a dash. The widget recalculates the chart window from cached history for future WidgetKit entries and hides a chart when its window expires.
+Inverse and calculated charts use `Decimal` and align points by timestamp. Each history snapshot caches up to 32 calculated series in memory. Changing a market's history invalidates those series. The chart appends a live quote to the five-minute history when the gap is small and breaks the line across gaps longer than ten minutes. It estimates the price at the start of the 24-hour window by interpolating between adjacent five-minute points, so the change is marked with `≈`. The percentage is hidden if the beginning is missing or the end is stale. The detail screen shows separate check times for the current price and history. Before history loads, the app shows a loading state and the widget displays a dash. The widget recalculates the chart window from cached history for future WidgetKit entries and hides a chart when its window expires.
 
 A shared file-based limiter spaces app and widget requests at least two seconds apart. The app handles Kraken HTTP 429 responses, JSON API errors, and `Retry-After` headers with backoff from 15 to 120 seconds. Kraken limits requests by IP, which other devices may share.
 
@@ -68,11 +72,30 @@ Use a 30- or 60-second interval to reduce network activity. Shorter intervals wa
 - `Shared` contains the market catalog, `Decimal` calculations, provider requests, and shared JSON storage with atomic writes and file locking.
 - `Shared/Localization` contains language preferences, shared app and widget localization, and `Translations.xcstrings`.
 
-Run the checks from the repository root on macOS. They cover Kraken and Yahoo responses, price and history calculations, cache recovery, rate limiting, app startup, and widget pagination. The tests use temporary directories and local API responses.
+Run the checks from the repository root on macOS. They cover Kraken and Yahoo responses, price and history calculations, cache recovery, rate limiting, app startup, and widget pagination. They also check early quote delivery, chart-only requests, poller release, lock contention, malformed rows, and late responses. The tests use temporary directories and local API responses.
 
 ```sh
 bash Tests/run.sh
 ```
+
+### December 12, 2026 verification
+
+The comparison used revision `fc2138f` and the updated working tree on the same Mac, with Swift optimization enabled. In a two-pair fixture with a saved catalog, local ticker and candle responses, and the normal two-second Kraken limiter, the first quotes reached `PriceStore` in 13 ms instead of 2.02 s. Opening the second chart took 2.11 s instead of 4.06 s. The two operations together used one ticker request instead of two. This measured data availability before screen rendering.
+
+The cache benchmark used 2,000 catalog entries and 32 histories with 289 candles each. Each number below is the median of three runs, each reporting the median of seven samples.
+
+| Operation | Before | After |
+|---|---:|---:|
+| Read a snapshot with a new store instance | 25.8 ms | 26.0 ms |
+| Read the same snapshot 100 times with a warm cache | 40.4 ms | 44.1 ms |
+| Write one market history and read the updated snapshot | 66.0 ms | 53.2 ms |
+| Build 1,000 chart windows from the same USD cross rate | 587.0 ms | 1.1 ms |
+
+Repeated cross-rate windows reuse the aligned closes. The first calculation still performs the timestamp join and decimal conversions. The warm read took about 0.04 ms more per snapshot. History writes still encode the entire JSON file, so their cost increases with the size of the watchlist.
+
+With two store instances sharing a directory, two writers and four readers completed 1,000 quote batch submissions, 40 history updates and 4,000 snapshot reads. The median of three runs fell from 4.72 s to 3.58 s. Each run checked consistent prices across 12 pairs and monotonic updates. File descriptor counts were unchanged at completion. This short test does not measure long-term battery or memory behavior on an iPhone.
+
+All seven local check suites, unsigned Release builds, and Xcode Analyze passed for the relevant targets. Both the device and arm64 simulator builds included the app and widget. CoreSimulator was unavailable for a UI run. The checks used local provider responses.
 
 ### November 26, 2026 verification
 

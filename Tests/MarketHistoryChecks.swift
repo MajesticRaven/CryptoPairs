@@ -46,14 +46,36 @@ private struct MarketHistoryChecks {
         precondition(route("A", "USD").history(from: series) == [point(600, 8), point(300, 7), point(0, 10)])
         precondition(cross.history(from: series) == [point(600, 32), point(0, 20)])
         precondition(cross.history(from: ["aUSD": left]).isEmpty)
+        let cached = HistoryCache(markets: series)
+        let first = PriceHistory(route: cross, cache: cached, quote: nil, now: now)
+        precondition(first.points == cross.history(from: series))
+        var changed = cached
+        changed.markets["aUSD"] = MarketHistory(points: [point(0, 20)], fetchedAt: now)
+        precondition(changed.points(for: cross) == [point(0, 40)] && cached.points(for: cross) == first.points)
+        let encoded = try JSONEncoder().encode(changed)
+        let persisted = try JSONSerialization.jsonObject(with: encoded) as! [String: Any]
+        precondition(Set(persisted.keys) == ["markets"])
+        let restored = try JSONDecoder().decode(HistoryCache.self, from: encoded)
+        precondition(restored.points(for: cross) == [point(0, 40)])
+        let future = now.addingTimeInterval(30)
+        let live = Quote(value: 21, receivedAt: future, isCalculated: true, marketIDs: cross.marketIDs)
+        let chart = PriceHistory(route: cross, cache: cached, quote: live, now: future)
+        precondition(chart.points.last?.value == 21 && cached.points(for: cross).last?.value == 20)
+        let mismatched = Quote(value: 100, receivedAt: future, isCalculated: true, marketIDs: ["ba"])
+        let alternateChart = PriceHistory(route: cross, cache: cached, quote: mismatched, now: future)
+        precondition(alternateChart.points == first.points)
+        precondition(catalog.assets == ["A", "B", "C", "USD"])
+        for (count, minimum) in [(0, 5), (1, 5), (50, 5), (51, 6), (100, 6), (101, 8), (151, 10)] {
+            precondition(MarketCatalog.minimumInterval(marketCount: count) == minimum)
+        }
 
         let history = PriceHistory(points: [point(86_550, 90), point(86_250, 110), point(900, 120),
                                            point(0, 100), point(-1, 55)], quote: nil, now: now)
         precondition(history.points.first == point(86_400, 100))
         precondition(history.changePercent == 0 && history.points.last == point(0, 100))
-        let staleChart = PriceHistory(points: history.points, quote: nil, now: now.addingTimeInterval(601))
+        let staleChart = history.aged(to: now.addingTimeInterval(601))
         precondition(staleChart.changePercent == nil && staleChart.points.last == point(0, 100))
-        let expiredChart = PriceHistory(points: history.points, quote: nil, now: now.addingTimeInterval(86_401))
+        let expiredChart = history.aged(to: now.addingTimeInterval(86_401))
         precondition(expiredChart.points.isEmpty)
         let partialChart = PriceHistory(points: [point(86_390, 90), point(86_090, 110), point(0, 100)],
                                         quote: nil, now: now)

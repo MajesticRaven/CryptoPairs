@@ -17,7 +17,7 @@ private final class ProviderFixture: URLProtocol, @unchecked Sendable {
         let body: String
         switch (url.lastPathComponent, pair) {
         case ("AssetPairs", _):
-            body = #"{"error":[],"result":{"NEAR/ETH":{"base":"NEAR","quote":"ETH","altname":"NEARETH","status":"online"},"ETH/NEAR":{"base":"ETH","quote":"NEAR","altname":"ETHNEAR","status":"online"},"NEAR/USD":{"base":"NEAR","quote":"USD","altname":"NEARUSD","status":"online"},"ETH/USD":{"base":"ETH","quote":"USD","altname":"ETHUSD","status":"online"}}}"#
+            body = #"{"error":[],"result":{"BAD":null,"INVALID":{"base":"","quote":"USD","altname":"X","status":"online"},"NEAR/ETH":{"base":"NEAR","quote":"ETH","altname":"NEARETH","status":"online"},"ETH/NEAR":{"base":"ETH","quote":"NEAR","altname":"ETHNEAR","status":"online"},"NEAR/USD":{"base":"NEAR","quote":"USD","altname":"NEARUSD","status":"online"},"ETH/USD":{"base":"ETH","quote":"USD","altname":"ETHUSD","status":"online"}}}"#
         case ("Ticker", "NEARETH"):
             body = Self.directMarketRecovered.withLock { $0 }
                 ? #"{"error":[],"result":{"NEAR/ETH":{"c":["0.003"]}}}"#
@@ -37,6 +37,9 @@ private final class ProviderFixture: URLProtocol, @unchecked Sendable {
             body = historyResponse(marketID: "BTC/USD", opens: [Self.currentBar])
         case ("OHLC", "PARTIAL"):
             body = historyResponse(marketID: "BTC/USD", opens: [Self.currentBar - 300, Self.currentBar])
+        case ("OHLC", "MALFORMED"):
+            let now = Self.currentBar
+            body = #"{"error":[],"result":{"BTC/USD":[null,[\#(now - 600),"1","1","1","bad"],[\#(now - 300),"1","1","1","12.5"],[]],"last":0}}"#
         case ("OHLC", "ETHUSD"), ("OHLC", "NEARUSD"), ("OHLC", "NEARETH"):
             let marketID = ["ETHUSD": "ETH/USD", "NEARUSD": "NEAR/USD", "NEARETH": "NEAR/ETH"][pair!]!
             body = historyResponse(marketID: marketID, opens: [Self.currentBar - 300, Self.currentBar])
@@ -112,6 +115,8 @@ private struct ProviderChecks {
         precondition(recovered.points == full.points)
         let partial = try await api().fetchHistory(market: btc("PARTIAL"), previous: short)
         precondition(partial.points.first == short.points.first && partial.points.last?.date == current)
+        let valid = try await api().fetchHistory(market: btc("MALFORMED"))
+        precondition(valid.points == [HistoryPoint(date: current, value: Decimal(25) / 2)])
 
         try await checkHistoryIndependence(api: api(), market: btc("TICKERDOWN"))
         try await checkHistoryIndependence(api: api(), market: btc("THROTTLE"))
@@ -187,6 +192,7 @@ private struct ProviderChecks {
         try await refresher.refresh(updateCatalog: true, historyPair: pair)
         let snapshot = try store.readSnapshot()
         let catalog = snapshot.catalog!
+        precondition(catalog.markets.count == 4 && !catalog.assets.contains(""))
         precondition(catalog.unavailableTickerIDs == ["NEAR/ETH", "ETH/NEAR"])
         precondition(catalog.route(for: pair)?.marketIDs == ["NEAR/USD", "ETH/USD"])
         precondition(snapshot.cache.quotes[key]?.value == Decimal(string: "0.002"))

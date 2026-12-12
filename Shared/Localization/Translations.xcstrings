@@ -1633,6 +1633,23 @@
         }
       }
     },
+    "error.refreshBusy": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Another refresh is still running. Try again shortly."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Обновление ещё не завершилось. Повторите попытку чуть позже."
+          }
+        }
+      }
+    },
     "error.quoteRemoved": {
       "extractionState": "manual",
       "localizations": {

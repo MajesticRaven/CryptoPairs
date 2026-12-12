@@ -18,17 +18,26 @@ struct PriceHistory {
     let referenceDate: Date
     let isComplete: Bool
 
-    init(route: PriceRoute?, markets: [String: MarketHistory], quote: Quote?, now: Date = Date()) {
+    init(route: PriceRoute?, cache: HistoryCache, quote: Quote?, now: Date = Date()) {
         let currentQuote = route.flatMap { route in
             quote?.matches(isCalculated: route.isCalculated, marketIDs: route.marketIDs) == true ? quote : nil
         }
-        self.init(points: route?.history(from: markets) ?? [], quote: currentQuote, now: now)
+        // MarketHistory normalizes closes on input. Inversion and timestamp joins preserve that order.
+        self.init(ordered: route.map(cache.points(for:)) ?? [], quote: currentQuote, now: now)
     }
 
     init(points: [HistoryPoint], quote: Quote?, now: Date = Date()) {
+        self.init(ordered: HistoryPoint.orderedCloses(points), quote: quote, now: now)
+    }
+
+    func aged(to date: Date) -> PriceHistory {
+        PriceHistory(ordered: points, quote: nil, now: date)
+    }
+
+    private init(ordered points: [HistoryPoint], quote: Quote?, now: Date) {
         referenceDate = now
         let start = now.addingTimeInterval(-86_400)
-        var samples = HistoryPoint.orderedCloses(points)
+        var samples = points
         if let last = samples.last, last.date > now {
             let end = Self.lowerBound(of: now, in: samples)
             let pastEnd = samples[end].date == now ? end + 1 : end

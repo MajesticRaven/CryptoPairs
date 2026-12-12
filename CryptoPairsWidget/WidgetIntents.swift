@@ -8,7 +8,12 @@ struct RefreshPricesIntent: AppIntent {
     func perform() async throws -> some IntentResult {
         defer { WidgetCenter.shared.reloadTimelines(ofKind: AppIdentity.widgetKind) }
         let store = try SharedStore()
-        try await PriceRefresh(store: store).refresh(updateCatalog: false, reuseInFlight: true)
+        do {
+            try await PriceRefresh(store: store, leaseTimeout: .seconds(8)).refresh(updateCatalog: false, reuseInFlight: true)
+        } catch PriceError.refreshBusy {
+            // The app may already have saved the prices while waiting for history.
+            // Reload those rows without starting a second network cycle.
+        }
         return .result()
     }
 }
