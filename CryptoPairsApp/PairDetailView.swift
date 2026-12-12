@@ -19,7 +19,7 @@ struct PairDetailView: View {
     var body: some View {
         let route = prices.catalog?.route(for: currentPair)
         let markets = route?.marketIDs.compactMap { prices.history.markets[$0] } ?? []
-        let history = PriceHistory(route: route, markets: prices.history.markets, quote: quote)
+        let history = PriceHistory(route: route, cache: prices.history, quote: quote)
         let historyError = markets.compactMap(\.error).first
         NavigationStack {
             ScrollView {

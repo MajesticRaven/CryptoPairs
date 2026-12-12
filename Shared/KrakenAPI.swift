@@ -24,6 +24,16 @@ struct KrakenAPI {
         let status: String
     }
 
+    // Keep the position of malformed rows so dropping the final (open) candle
+    // can never discard a valid close or promote a partial candle.
+    private struct Row<Value: Decodable>: Decodable {
+        let value: Value?
+
+        init(from decoder: Decoder) {
+            value = try? Value(from: decoder)
+        }
+    }
+
     private struct Ticker: Decodable {
         let close: String?
 
@@ -68,7 +78,7 @@ struct KrakenAPI {
     }
 
     private struct OHLCResult: Decodable {
-        let candles: [String: [Candle]]
+        let candles: [String: [Row<Candle>]]
 
         private struct MarketKey: CodingKey {
             let stringValue: String
@@ -80,21 +90,24 @@ struct KrakenAPI {
 
         init(from decoder: Decoder) throws {
             let values = try decoder.container(keyedBy: MarketKey.self)
-            var candles: [String: [Candle]] = [:]
+            var candles: [String: [Row<Candle>]] = [:]
             for key in values.allKeys where key.stringValue != "last" {
-                candles[key.stringValue] = try values.decode([Candle].self, forKey: key)
+                candles[key.stringValue] = try? values.decode([Row<Candle>].self, forKey: key)
             }
             self.candles = candles
         }
     }
 
     func fetchCatalog() async throws -> MarketCatalog {
-        let markets: [String: CatalogMarket] = try await request(
+        let markets: [String: Row<CatalogMarket>] = try await request(
             endpoint: "AssetPairs",
             query: [URLQueryItem(name: "aclass_base", value: "currency")]
         )
-        let active = markets.filter { $0.value.status == "online" }.map { id, market in
-            Market(id: id, base: market.base, quote: market.quote, requestName: market.altname)
+        let active = markets.compactMap { id, row -> Market? in
+            guard let market = row.value, market.status == "online", !id.isEmpty,
+                  !market.base.isEmpty, !market.quote.isEmpty, market.base != market.quote,
+                  !market.altname.isEmpty, !market.altname.contains(",") else { return nil }
+            return Market(id: id, base: market.base, quote: market.quote, requestName: market.altname)
         }.sorted { $0.id < $1.id }
         guard !active.isEmpty else { throw PriceError.invalidResponse }
         return MarketCatalog(fetchedAt: Date(), markets: active)
@@ -138,7 +151,8 @@ struct KrakenAPI {
         }
         // Kraken always includes the unfinished current candle as its last entry.
         let fetchedAt = Date()
-        let closed = candles.dropLast().compactMap { candle -> HistoryPoint? in
+        let closed = candles.dropLast().compactMap { row -> HistoryPoint? in
+            guard let candle = row.value else { return nil }
             let date = candle.openedAt.addingTimeInterval(300)
             return date <= fetchedAt ? HistoryPoint(date: date, value: candle.close) : nil
         }

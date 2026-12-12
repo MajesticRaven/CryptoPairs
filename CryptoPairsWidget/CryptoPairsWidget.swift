@@ -109,7 +109,7 @@ private struct PriceWidgetProvider: TimelineProvider {
             copy.date = date
             copy.rows = entry.rows.mapValues { row in
                 var aged = row
-                aged.history = PriceHistory(points: row.history.points, quote: nil, now: date)
+                aged.history = row.history.aged(to: date)
                 return aged
             }
             return copy
@@ -143,7 +143,7 @@ private struct PriceWidgetProvider: TimelineProvider {
                     isYahooMarket: pair.isYahooMarket,
                     movement: quote?.movement ?? .unknown,
                     error: cache.errors[key],
-                    history: PriceHistory(route: route, markets: snapshot.history.markets, quote: quote, now: date)
+                    history: PriceHistory(route: route, cache: snapshot.history, quote: quote, now: date)
                 )
             }
             return PriceWidgetEntry(

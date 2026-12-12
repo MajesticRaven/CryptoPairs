@@ -8,20 +8,15 @@ extension MarketHistory {
 
 struct PriceRefresh {
     let store: SharedStore
+    var leaseTimeout: Duration = .seconds(30)
+    var onKrakenQuotes: (@Sendable (QuoteCache) async -> Void)?
 
     func refresh(updateCatalog: Bool, historyPair: TrackedPair? = nil, reuseInFlight: Bool = false,
                  includeKraken: Bool = true, loadMissingCatalog: Bool = false) async throws {
-        try Task.checkCancellation()
-        var lease = try store.beginRefresh()
-        let joinedRefresh = lease == nil && reuseInFlight && !updateCatalog && historyPair == nil && !loadMissingCatalog
-        while lease == nil {
-            try await Task.sleep(for: .milliseconds(250))
-            try Task.checkCancellation()
-            lease = try store.beginRefresh()
-        }
-        guard let descriptor = lease else { return }
+        let canReuse = reuseInFlight && !updateCatalog && historyPair == nil && !loadMissingCatalog
+        let (descriptor, waited) = try await acquireLease()
         defer { store.endRefresh(descriptor) }
-        if joinedRefresh, store.completedFullRefresh(descriptor) { return }
+        if waited && canReuse && store.completedFullRefresh(descriptor) { return }
         try store.setCompletedFullRefresh(false, descriptor: descriptor)
         let settings = try store.readSettings()
         let krakenPairs = settings.pairs.filter { !$0.isYahooMarket }
@@ -38,6 +33,31 @@ struct PriceRefresh {
             try store.saveCatalog(catalog)
         }
         try store.setCompletedFullRefresh(includeKraken, descriptor: descriptor)
+    }
+
+    // Opening a chart for an already priced pair needs only its missing candles.
+    // Check settings and freshness again after any app/widget refresh ahead of us.
+    func refreshHistory(for pair: TrackedPair) async throws {
+        let (descriptor, _) = try await acquireLease()
+        defer { store.endRefresh(descriptor) }
+        try store.setCompletedFullRefresh(false, descriptor: descriptor)
+        guard try store.readSettings().pairs.contains(pair), let catalog = try store.readCatalog() else { return }
+        try await loadHistory(catalog: catalog, pairs: [pair], historyPair: pair, api: KrakenAPI(store: store))
+    }
+
+    private func acquireLease() async throws -> (descriptor: Int32, waited: Bool) {
+        // The other process may be suspended while it holds the network lease.
+        // Never steal its lock or leave the refresh control spinning indefinitely.
+        let deadline = ContinuousClock.now.advanced(by: leaseTimeout)
+        var waited = false
+        while true {
+            try Task.checkCancellation()
+            if let descriptor = try store.beginRefresh() { return (descriptor, waited) }
+            let remaining = ContinuousClock.now.duration(to: deadline)
+            guard remaining > .zero else { throw PriceError.refreshBusy }
+            waited = true
+            try await Task.sleep(for: min(remaining, .milliseconds(250)))
+        }
     }
 
     private func refreshKraken(pairs: [TrackedPair], updateCatalog: Bool, historyPair: TrackedPair?, attemptedAt: Date) async throws {
@@ -143,7 +163,9 @@ struct PriceRefresh {
         }
         let message = unresolvedFailure ?? catalogWarning ?? (errors.isEmpty ? nil : LocalizedMessage("error.partialUpdate"))
         try Task.checkCancellation()
-        try store.saveQuotes(quotes, for: pairs, errors: errors, message: message, attemptedAt: attemptedAt)
+        let saved = try store.saveQuotes(quotes, for: pairs, errors: errors, message: message, attemptedAt: attemptedAt)
+        await onKrakenQuotes?(saved)
+        try Task.checkCancellation()
         guard !loaded.isRateLimited else { return }
         let historyPairs = historyPair == nil ? pairs.filter { quotes[$0.id.uuidString] != nil } : pairs
         guard !historyPairs.isEmpty else { return }
@@ -202,11 +224,9 @@ struct PriceRefresh {
             marketIDs = Set(catalog.uniqueMarketIDs(for: pairs))
             requestCount = 1
         }
-        let markets = catalog.markets.filter { market in
-            guard marketIDs.contains(market.id) else { return false }
-            guard let history = cache.markets[market.id] else { return true }
-            return history.shouldRefresh(at: now)
-        }.sorted { left, right in
+        let stale = marketIDs.filter { cache.markets[$0]?.shouldRefresh(at: now) ?? true }
+        guard !stale.isEmpty else { return }
+        let markets = catalog.markets.filter { stale.contains($0.id) }.sorted { left, right in
             let leftDate = max(cache.markets[left.id]?.fetchedAt ?? .distantPast, cache.markets[left.id]?.retryAt ?? .distantPast)
             let rightDate = max(cache.markets[right.id]?.fetchedAt ?? .distantPast, cache.markets[right.id]?.retryAt ?? .distantPast)
             return leftDate == rightDate ? left.id < right.id : leftDate < rightDate
@@ -221,12 +241,13 @@ struct PriceRefresh {
                 try Task.checkCancellation()
                 var saved = cache.markets[market.id] ?? MarketHistory(points: [], fetchedAt: .distantPast)
                 saved.error = error.message
+                let retry = Date().addingTimeInterval(120)
                 if case .rateLimited(let retryAt) = error {
-                    saved.retryAt = max(retryAt, now.addingTimeInterval(120))
+                    saved.retryAt = max(retryAt, retry)
                     try store.saveHistory(saved, for: market.id)
                     return
                 }
-                saved.retryAt = now.addingTimeInterval(120)
+                saved.retryAt = retry
                 try store.saveHistory(saved, for: market.id)
             }
         }

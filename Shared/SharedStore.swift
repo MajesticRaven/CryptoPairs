@@ -66,6 +66,7 @@ private final class DecodedFile<Value: Decodable & Sendable>: @unchecked Sendabl
 struct SharedStore: Sendable {
     private let decodedCatalog = DecodedFile<MarketCatalog>()
     private let decodedHistory = DecodedFile<HistoryCache>()
+    private let decodedQuotes = DecodedFile<QuoteCache>()
     let directory: URL
 
     init(directory: URL? = nil) throws {
@@ -113,11 +114,11 @@ struct SharedStore: Sendable {
                 if previous != settings { try write(settings, file: "settings.json") }
                 return
             }
-            if let stored = try readDerived(QuoteCache.self, file: "quotes.json") {
+            if let stored = try readDerived(QuoteCache.self, file: "quotes.json", cache: decodedQuotes) {
                 // Attach legacy quotes to the pairs they were loaded for before changing IDs or symbols.
                 // This write only removes data already invalid against the committed settings.
                 let current = quoteCache(stored, for: previous.pairs)
-                if current != stored { try write(current, file: "quotes.json") }
+                if current != stored { try writeQuotes(current) }
             }
             try write(settings, file: "settings.json")
             // History belongs to markets. Trimming it is optional once the new list is committed.
@@ -132,7 +133,7 @@ struct SharedStore: Sendable {
         let retained = history.markets.filter { marketIDs.contains($0.key) }
         guard retained.count != history.markets.count else { return }
         history.markets = retained
-        try write(history, file: "history.json")
+        try writeHistory(history)
     }
 
     func readCatalog() throws -> MarketCatalog? {
@@ -140,7 +141,7 @@ struct SharedStore: Sendable {
     }
 
     func saveCatalog(_ catalog: MarketCatalog) throws {
-        try withLock { try write(catalog, file: "catalog.json") }
+        try withLock { _ = try write(catalog, file: "catalog.json") }
     }
 
     func readCache() throws -> QuoteCache {
@@ -148,7 +149,7 @@ struct SharedStore: Sendable {
     }
 
     private func readQuoteCache(for pairs: [TrackedPair]) throws -> QuoteCache {
-        quoteCache(try readDerived(QuoteCache.self, file: "quotes.json") ?? QuoteCache(), for: pairs)
+        quoteCache(try readDerived(QuoteCache.self, file: "quotes.json", cache: decodedQuotes) ?? QuoteCache(), for: pairs)
     }
 
     private func quoteCache(_ stored: QuoteCache, for pairs: [TrackedPair]) -> QuoteCache {
@@ -156,12 +157,15 @@ struct SharedStore: Sendable {
         let previous = Set(stored.pairs ?? pairs)
         let current = Set(pairs)
         let validIDs = Set(previous.intersection(current).map { $0.id.uuidString })
+        cache.quotes = stored.quotes.filter { validIDs.contains($0.key) && $0.value.value > 0 }
+        if let saved = cache.vanguardQuote, saved.value <= 0 || saved.marketAt == nil {
+            cache.vanguardQuote = nil
+        }
         if cache.vanguardQuote == nil {
             cache.vanguardQuote = previous.filter(\.isVanguard).compactMap { stored.quotes[$0.id.uuidString] }
-                .filter { $0.marketAt != nil }
+                .filter { $0.marketAt != nil && $0.value > 0 }
                 .max { $0.receivedAt < $1.receivedAt }
         }
-        cache.quotes = stored.quotes.filter { validIDs.contains($0.key) }
         cache.errors = stored.errors.filter { validIDs.contains($0.key) }
         if previous.filter({ !$0.isYahooMarket }) != current.filter({ !$0.isYahooMarket }) {
             cache.message = nil
@@ -186,24 +190,32 @@ struct SharedStore: Sendable {
             guard catalog?.uniqueMarketIDs(for: settings.pairs).contains(marketID) == true else { return }
             var cache = try readDerived(HistoryCache.self, file: "history.json", cache: decodedHistory) ?? HistoryCache()
             if let previous = cache.markets[marketID], previous.fetchedAt > history.fetchedAt { return }
-            cache.markets[marketID] = history
-            try write(cache, file: "history.json")
+            // Only the changed market needs a round trip through the on-disk date format.
+            cache.markets[marketID] = try decode(MarketHistory.self, from: encode(history))
+            try writeHistory(cache)
         }
     }
 
-    func saveQuotes(_ quotes: [String: Quote], for expectedPairs: [TrackedPair], errors: [String: LocalizedMessage], message: LocalizedMessage?, attemptedAt: Date, updateMessage: Bool = true) throws {
+    @discardableResult
+    func saveQuotes(_ quotes: [String: Quote], for expectedPairs: [TrackedPair], errors: [String: LocalizedMessage],
+                    message: LocalizedMessage?, attemptedAt: Date, updateMessage: Bool = true) throws -> QuoteCache {
         try withLock {
             let settings = try read(AppSettings.self, file: "settings.json") ?? AppSettings()
             var cache = try readQuoteCache(for: settings.pairs)
             let expected = Set(expectedPairs)
             let matching = settings.pairs.filter { expected.contains($0) }
-            let pairIDs = Set(matching.map { $0.id.uuidString })
+            // A late or duplicate response must leave the row's warning intact as well as its price.
+            let pairIDs = Set(matching.map { $0.id.uuidString }.filter { id in
+                guard let previous = cache.quotes[id] else { return true }
+                let last = previous.receivedAt.timeIntervalSince1970 * 1000
+                if let quote = quotes[id] { return quote.receivedAt.timeIntervalSince1970 * 1000 > last }
+                return attemptedAt.timeIntervalSince1970 * 1000 >= last
+            })
             let vanguardIDs = Set(matching.filter(\.isVanguard).map { $0.id.uuidString })
-            guard !pairIDs.isEmpty else { return }
+            guard !pairIDs.isEmpty else { return cache }
             var quoteErrors = errors
             for (id, quote) in quotes where pairIDs.contains(id) {
                 let previous = cache.quotes[id]
-                if let previous, previous.receivedAt >= quote.receivedAt { continue }
                 if let oldMarketAt = previous?.marketAt, let marketAt = quote.marketAt, marketAt < oldMarketAt {
                     quoteErrors[id] = LocalizedMessage("error.olderQuote")
                     continue
@@ -224,7 +236,7 @@ struct SharedStore: Sendable {
             for (id, error) in quoteErrors where pairIDs.contains(id) { cache.errors[id] = error }
             if updateMessage, expectedPairs.count == pairIDs.count { cache.message = message }
             cache.lastAttempt = max(cache.lastAttempt ?? .distantPast, attemptedAt)
-            try write(cache, file: "quotes.json")
+            return try writeQuotes(cache)
         }
     }
 
@@ -355,7 +367,7 @@ struct SharedStore: Sendable {
     func recordRequestSuccess() throws {
         try withLock {
             var budget = try read(RequestBudget.self, file: "request-budget.json") ?? RequestBudget()
-            guard budget.retryAt != .distantPast || budget.backoffSeconds != 15 else { return }
+            guard budget.retryAt <= Date(), budget.retryAt != .distantPast || budget.backoffSeconds != 15 else { return }
             budget.retryAt = .distantPast
             budget.backoffSeconds = 15
             try write(budget, file: "request-budget.json")
@@ -414,11 +426,11 @@ struct SharedStore: Sendable {
                 changed = true
             }
         }
-        if !ambiguous.isEmpty, var cache = try readDerived(QuoteCache.self, file: "quotes.json") {
+        if !ambiguous.isEmpty, var cache = try readDerived(QuoteCache.self, file: "quotes.json", cache: decodedQuotes) {
             // A cached value shared by two different rows cannot be attributed to either safely.
             cache.quotes = cache.quotes.filter { !ambiguous.contains($0.key) }
             cache.errors = cache.errors.filter { !ambiguous.contains($0.key) }
-            try write(cache, file: "quotes.json")
+            try writeQuotes(cache)
         }
         if changed { try write(settings, file: "settings.json") }
         return settings
@@ -473,14 +485,37 @@ struct SharedStore: Sendable {
         try fileData(file).map { try decode(type, from: $0) }
     }
 
-    private func write<T: Encodable>(_ value: T, file: String) throws {
+    private func encode<T: Encodable>(_ value: T) throws -> Data {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .millisecondsSince1970
-        let data = try encoder.encode(value)
+        return try encoder.encode(value)
+    }
+
+    private func writeHistory(_ history: HistoryCache) throws {
+        let data = try write(history, file: "history.json")
+        decodedHistory.data = data
+        decodedHistory.value = history
+    }
+
+    @discardableResult
+    private func writeQuotes(_ quotes: QuoteCache) throws -> QuoteCache {
+        // The widget decodes milliseconds since 1970. Use the same timestamps in the app,
+        // including the rounding from converting Date's reference epoch.
+        let data = try write(quotes, file: "quotes.json")
+        let committed = try decode(QuoteCache.self, from: data)
+        decodedQuotes.data = data
+        decodedQuotes.value = committed
+        return committed
+    }
+
+    @discardableResult
+    private func write<T: Encodable>(_ value: T, file: String) throws -> Data {
+        let data = try encode(value)
         #if os(iOS)
         try data.write(to: directory.appendingPathComponent(file), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         #else
         try data.write(to: directory.appendingPathComponent(file), options: .atomic)
         #endif
+        return data
     }
 }

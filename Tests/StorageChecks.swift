@@ -52,11 +52,88 @@ private struct StorageChecks {
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = try SharedStore(directory: directory)
         try checkFileReplacement(store)
+        try checkLateWrites(store)
+        try checkTimestampPrecision(store)
         try checkMigration(store)
         try checkWidgetPages(store)
+        try await checkRefreshLease(store)
         try await checkBudgets(store)
         try await checkPartialRefresh(store)
         print("Passed cache replacement, duplicate ID migration, independent widget pages, retry limits and partial refresh.")
+    }
+
+    private static func checkTimestampPrecision(_ store: SharedStore) throws {
+        let reader = try SharedStore(directory: store.directory)
+        let pair = TrackedPair(base: "BTC", quote: "USD")
+        let key = pair.id.uuidString
+        try store.saveSettings(AppSettings(pairs: [pair]))
+        let market = Market(id: "BTCUSD", base: "BTC", quote: "USD", requestName: "BTCUSD")
+        try store.saveCatalog(MarketCatalog(fetchedAt: Date(), markets: [market]))
+        for i in 1...8 {
+            // Some Date values change by a fraction of a microsecond in millisecondsSince1970.
+            let date = Date(timeIntervalSinceReferenceDate: 820_000_000 + Double(i) * 1.000001)
+            let quote = Quote(value: Decimal(i), receivedAt: date, isCalculated: false)
+            try store.saveHistory(MarketHistory(points: [HistoryPoint(date: date, value: 1)], fetchedAt: date), for: market.id)
+            let saved = try store.saveQuotes([key: quote], for: [pair], errors: [:], message: nil, attemptedAt: date)
+            let other = try reader.readSnapshot()
+            let local = try store.readSnapshot()
+            precondition(saved == other.cache && local.cache == other.cache && local.history.markets == other.history.markets)
+            try store.saveQuotes([key: quote], for: [pair], errors: [:], message: nil, attemptedAt: date)
+            let duplicate = try reader.readCache()
+            precondition(duplicate == saved, "A repeated timestamp reset the price direction after serialization")
+        }
+    }
+
+    private static func checkRefreshLease(_ store: SharedStore) async throws {
+        let widget = try SharedStore(directory: store.directory)
+        let before = try store.readCache()
+        guard let descriptor = try store.beginRefresh() else { preconditionFailure("Missing refresh lock") }
+        do {
+            defer { store.endRefresh(descriptor) }
+            do {
+                try await PriceRefresh(store: widget, leaseTimeout: .milliseconds(50))
+                    .refresh(updateCatalog: false, reuseInFlight: true)
+                preconditionFailure("Waited indefinitely or ignored the active lease")
+            } catch PriceError.refreshBusy {}
+            let waiting = Task {
+                try await PriceRefresh(store: widget).refresh(updateCatalog: true)
+            }
+            try await Task.sleep(for: .milliseconds(20))
+            waiting.cancel()
+            do {
+                try await waiting.value
+                preconditionFailure("A canceled wait must not start a refresh")
+            } catch is CancellationError {}
+            let locked = try widget.beginRefresh()
+            precondition(locked == nil)
+        }
+        guard let recovered = try widget.beginRefresh() else { preconditionFailure("A waiter leaked the lease") }
+        widget.endRefresh(recovered)
+        let after = try widget.readCache()
+        precondition(before == after)
+    }
+
+    private static func checkLateWrites(_ store: SharedStore) throws {
+        let pair = TrackedPair(base: "BTC", quote: "USD")
+        let key = pair.id.uuidString
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let latest = Quote(value: 123, receivedAt: now, isCalculated: false)
+        let warning = LocalizedMessage("error.krakenTimeout")
+        try store.saveSettings(AppSettings(pairs: [pair]))
+        try store.saveQuotes([key: latest], for: [pair], errors: [:], message: nil, attemptedAt: now)
+        let other = try SharedStore(directory: store.directory)
+        try other.saveQuotes([:], for: [pair], errors: [key: warning], message: warning, attemptedAt: now.addingTimeInterval(-1))
+        let successful = try store.readCache()
+        precondition(successful.errors.isEmpty && successful.message == nil)
+        let failedAt = now.addingTimeInterval(30)
+        try other.saveQuotes([:], for: [pair], errors: [key: warning], message: warning, attemptedAt: failedAt)
+        try store.saveQuotes([key: latest], for: [pair], errors: [:], message: nil, attemptedAt: now)
+        let failed = try other.readCache()
+        precondition(failed.errors[key] == warning && failed.message == warning && failed.lastAttempt == failedAt)
+        let recovered = Quote(value: 124, receivedAt: now.addingTimeInterval(40), isCalculated: false)
+        try store.saveQuotes([key: recovered], for: [pair], errors: [:], message: nil, attemptedAt: recovered.receivedAt)
+        let current = try other.readCache()
+        precondition(current.errors.isEmpty && current.message == nil && current.quotes[key]?.movement == .up)
     }
 
     private static func checkFileReplacement(_ store: SharedStore) throws {
@@ -127,6 +204,10 @@ private struct StorageChecks {
         let hour = RequestBudget.retryDate("3600")!
         precondition(abs(hour.timeIntervalSinceNow - 3600) < 2)
         let budgetFile = store.directory.appendingPathComponent("request-budget.json")
+        let retry = try store.recordRateLimit(retryAt: Date().addingTimeInterval(600))
+        try store.recordRequestSuccess()
+        let active = try store.readSnapshot()
+        precondition(abs(active.retryAt.timeIntervalSince(retry)) < 0.001, "A late success erased the shared cooldown")
         try Data(#"{"nextRequestAt":1e250,"retryAt":1e250,"backoffSeconds":15}"#.utf8).write(to: budgetFile)
         let snapshot = try store.readSnapshot()
         precondition(snapshot.retryAt == .distantFuture)

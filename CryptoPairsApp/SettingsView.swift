@@ -119,10 +119,10 @@ struct SettingsView: View {
                     } label: {
                         Label(tr("settings.exchange"), systemImage: "globe")
                     }
-                    if let catalog = prices.catalog {
+                    if prices.catalog != nil {
                         LabeledContent(
                             tr("settings.marketCount"),
-                            value: "\(catalog.uniqueMarketIDs(for: prices.settings.pairs).count)"
+                            value: "\(prices.marketCount)"
                         )
                     }
                 } header: {

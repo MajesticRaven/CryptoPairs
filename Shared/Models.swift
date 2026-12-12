@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 enum AppIdentity {
     static var groupID: String? {
@@ -75,7 +76,7 @@ struct AppSettings: Codable, Equatable, Sendable {
     ]
 }
 
-struct Market: Codable, Identifiable, Sendable {
+struct Market: Codable, Identifiable, Equatable, Sendable {
     let id: String
     let base: String
     let quote: String
@@ -88,6 +89,7 @@ struct MarketCatalog: Codable, Sendable {
     let retryAt: Date?
     let unavailableTickerIDs: Set<String>
     private let marketIDs: [CurrencyPair: [String]]
+    private let cachedAssets = OSAllocatedUnfairLock<[String]?>(initialState: nil)
 
     private struct CurrencyPair: Hashable {
         let base: String
@@ -124,7 +126,18 @@ struct MarketCatalog: Codable, Sendable {
     }
 
     var assets: [String] {
-        Array(Set(markets.flatMap { [$0.base, $0.quote] })).sorted()
+        // The widget never opens a picker. Build the sorted list only on first use.
+        cachedAssets.withLock { assets in
+            if let assets { return assets }
+            var symbols = Set<String>()
+            for market in markets {
+                symbols.insert(market.base)
+                symbols.insert(market.quote)
+            }
+            let sorted = symbols.sorted()
+            assets = sorted
+            return sorted
+        }
     }
 
     func withAvailability(unavailable: Set<String>, retryAt: Date?) -> MarketCatalog {
@@ -169,14 +182,17 @@ struct MarketCatalog: Codable, Sendable {
     }
 
     func minimumInterval(for pairs: [TrackedPair]) -> Int {
-        let marketCount = uniqueMarketIDs(for: pairs).count
+        Self.minimumInterval(marketCount: uniqueMarketIDs(for: pairs).count)
+    }
+
+    static func minimumInterval(marketCount: Int) -> Int {
         let priceRequests = (marketCount + 49) / 50
         let historyRequests = marketCount == 0 ? 0 : 1
         return max(5, 2 * (priceRequests + historyRequests))
     }
 }
 
-struct PriceLeg: Sendable {
+struct PriceLeg: Hashable, Sendable {
     let marketID: String?
     let inverted: Bool
 
@@ -200,7 +216,7 @@ struct PriceLeg: Sendable {
     }
 }
 
-struct PriceRoute: Sendable {
+struct PriceRoute: Hashable, Sendable {
     let numerator: PriceLeg
     let denominator: PriceLeg?
 
@@ -258,7 +274,7 @@ struct HistoryPoint: Codable, Hashable, Sendable {
     }
 }
 
-struct MarketHistory: Codable, Sendable {
+struct MarketHistory: Codable, Equatable, Sendable {
     let points: [HistoryPoint]
     let fetchedAt: Date
     var retryAt: Date?
@@ -283,7 +299,28 @@ struct MarketHistory: Codable, Sendable {
 }
 
 struct HistoryCache: Codable, Sendable {
-    var markets: [String: MarketHistory] = [:]
+    private enum CodingKeys: String, CodingKey { case markets }
+    private typealias Series = OSAllocatedUnfairLock<[PriceRoute: [HistoryPoint]]>
+    private var calculated = Series(initialState: [:])
+    var markets: [String: MarketHistory] {
+        // Copies of an old snapshot keep their own derived series.
+        didSet { calculated = Series(initialState: [:]) }
+    }
+
+    init(markets: [String: MarketHistory] = [:]) {
+        self.markets = markets
+    }
+
+    func points(for route: PriceRoute) -> [HistoryPoint] {
+        guard route.isCalculated else { return route.history(from: markets) }
+        if let points = calculated.withLock({ $0[route] }) { return points }
+        let points = route.history(from: markets)
+        calculated.withLock { series in
+            if series.count >= 32, let key = series.keys.first { series.removeValue(forKey: key) }
+            series[route] = points
+        }
+        return points
+    }
 }
 
 struct Quote: Codable, Hashable, Sendable {
@@ -349,6 +386,7 @@ struct QuoteCache: Codable, Equatable, Sendable {
 
 enum PriceError: LocalizedError {
     case storageUnavailable
+    case refreshBusy
     case catalogUnavailable
     case invalidResponse
     case provider(LocalizedMessage)
@@ -362,6 +400,8 @@ enum PriceError: LocalizedError {
         switch self {
         case .storageUnavailable:
             return LocalizedMessage("error.appGroup")
+        case .refreshBusy:
+            return LocalizedMessage("error.refreshBusy")
         case .catalogUnavailable:
             return LocalizedMessage("error.catalogUnavailable")
         case .invalidResponse:
@@ -400,8 +440,9 @@ enum PriceFormat {
         // Accept the thousands separators used by the display formatter and pasted amounts.
         guard raw.utf8.count <= 64 else { return nil }
         let normalized: String
+        // "0,125" is a decimal amount even on an English screen with a comma keypad.
         if (language == .english || raw.contains(".")),
-           raw.wholeMatch(of: #/[0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]*)?/#) != nil {
+           raw.wholeMatch(of: #/[1-9][0-9]{0,2}(?:,[0-9]{3})+(?:\.[0-9]*)?/#) != nil {
             normalized = raw.replacingOccurrences(of: ",", with: "")
         } else {
             normalized = raw.replacingOccurrences(of: ",", with: ".")

@@ -51,6 +51,9 @@ private struct LocalizationChecks {
         for language in AppLanguage.allCases {
             let display = PriceFormat.value(amount, language: language)
             precondition(PriceFormat.quantity(display, language: language) == amount)
+            precondition(PriceFormat.quantity("0,125", language: language) == Decimal(1) / 8)
+            let quote = Quote(value: 2000, receivedAt: Date(), isCalculated: false)
+            precondition(quote.convertedValue(amount: "0,001", reversed: false, language: language) == 2)
         }
         precondition(PriceFormat.quantity("1,234", language: .english) == 1234)
         precondition(PriceFormat.quantity("1,234", language: .russian) == Decimal(string: "1.234"))

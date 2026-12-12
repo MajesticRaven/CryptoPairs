@@ -87,7 +87,7 @@ struct ContentView: View {
                         pair: pair,
                         quote: quote,
                         error: prices.cache.errors[pair.id.uuidString],
-                        history: PriceHistory(route: route, markets: prices.history.markets, quote: quote)
+                        history: PriceHistory(route: route, cache: prices.history, quote: quote)
                     )
                 }
                 .buttonStyle(.plain)
@@ -147,27 +147,46 @@ struct ContentView: View {
                     }
                 }
                 Spacer(minLength: 8)
-                Button {
-                    prices.requestRefresh()
-                } label: {
-                    Group {
-                        if prices.isRefreshing {
-                            ProgressView().tint(.accentColor)
+                if prices.settings.pairs.allSatisfy(\.isYahooMarket) {
+                    let availableAt = prices.yahooNextRequestAt
+                    TimelineView(.explicit([Date.distantPast, availableAt])) { _ in
+                        if availableAt > Date.now && !prices.isRefreshing {
+                            Label(tr("widget.yahooAvailable", PriceFormat.time(availableAt, language: tr.language)),
+                                  systemImage: "hourglass")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.trailing)
                         } else {
-                            Image(systemName: "arrow.clockwise")
-                                .font(.body.weight(.semibold))
+                            refreshButton
                         }
                     }
-                    .frame(width: 44, height: 44)
-                    .background(Color.accentColor.opacity(0.12), in: Circle())
+                } else {
+                    refreshButton
                 }
-                .buttonStyle(.plain)
-                .foregroundStyle(.tint)
-                .accessibilityLabel(tr("refresh.allPairs"))
-                .disabled(prices.isRefreshing)
             }
         }
         .padding(.bottom, 4)
+    }
+
+    private var refreshButton: some View {
+        Button {
+            prices.requestRefresh()
+        } label: {
+            Group {
+                if prices.isRefreshing {
+                    ProgressView().tint(.accentColor)
+                } else {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.body.weight(.semibold))
+                }
+            }
+            .frame(width: 44, height: 44)
+            .background(Color.accentColor.opacity(0.12), in: Circle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(.tint)
+        .accessibilityLabel(tr("refresh.allPairs"))
+        .disabled(prices.isRefreshing)
     }
 
     private var intervalLabel: String {
