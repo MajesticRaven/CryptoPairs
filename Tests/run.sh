@@ -22,6 +22,7 @@ PLIST
             xcrun xcstringstool compile Shared/Localization/Translations.xcstrings --output-directory "$bundle/Contents/Resources"
             set -- "$bundle"
             ;;
+        Tests/AuditChecks.swift) sources+=(Tests/Audit/*.swift CryptoPairsApp/PriceStore.swift) ;;
         Tests/PriceStoreChecks.swift) sources+=(CryptoPairsApp/PriceStore.swift) ;;
         Tests/WidgetChecks.swift) sources=(CryptoPairsWidget/WidgetLayout.swift) ;;
     esac

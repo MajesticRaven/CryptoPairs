@@ -36,6 +36,21 @@
 		B00000000000000000000036 /* Localization.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000026 /* Localization.swift */; };
 		B00000000000000000000053 /* Translations.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000027 /* Translations.xcstrings */; };
 		B00000000000000000000054 /* Translations.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000027 /* Translations.xcstrings */; };
+		B10000000000000000000011 /* PriceStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000011 /* PriceStore.swift */; };
+		B10000000000000000000012 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000012 /* ContentView.swift */; };
+		B10000000000000000000013 /* PairEditorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000013 /* PairEditorView.swift */; };
+		B10000000000000000000014 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000014 /* SettingsView.swift */; };
+		B10000000000000000000015 /* PairDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000015 /* PairDetailView.swift */; };
+		B10000000000000000000020 /* Models.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000020 /* Models.swift */; };
+		B10000000000000000000021 /* SharedStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000021 /* SharedStore.swift */; };
+		B10000000000000000000022 /* KrakenAPI.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000022 /* KrakenAPI.swift */; };
+		B10000000000000000000023 /* PriceRefresh.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000023 /* PriceRefresh.swift */; };
+		B10000000000000000000024 /* PriceChart.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000024 /* PriceChart.swift */; };
+		B10000000000000000000025 /* YahooAPI.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000025 /* YahooAPI.swift */; };
+		B10000000000000000000026 /* Localization.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000026 /* Localization.swift */; };
+		B10000000000000000000032 /* WidgetLayout.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000032 /* WidgetLayout.swift */; };
+		B10000000000000000000063 /* ScreenTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000063 /* ScreenTests.swift */; };
+		B10000000000000000000027 /* Translations.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000027 /* Translations.xcstrings */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -90,6 +105,8 @@
 		A00000000000000000000061 /* CryptoPairsWidget.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = CryptoPairsWidget.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		A00000000000000000000026 /* Localization.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Localization/Localization.swift; sourceTree = "<group>"; };
 		A00000000000000000000027 /* Translations.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = Localization/Translations.xcstrings; sourceTree = "<group>"; };
+		A00000000000000000000062 /* CryptoPairsTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = CryptoPairsTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		A00000000000000000000063 /* ScreenTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Tests/ScreenTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -106,6 +123,7 @@
 				E00000000000000000000004 /* Shared */,
 				A00000000000000000000009 /* Signing.xcconfig */,
 				A00000000000000000000043 /* Assets.xcassets */,
+				A00000000000000000000063 /* ScreenTests.swift */,
 				E00000000000000000000005 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -158,6 +176,7 @@
 			isa = PBXGroup;
 			children = (
 				A00000000000000000000060 /* CryptoPairs.app */,
+				A00000000000000000000062 /* CryptoPairsTests.xctest */,
 				A00000000000000000000061 /* CryptoPairsWidget.appex */,
 			);
 			name = Products;
@@ -199,6 +218,20 @@
 			productReference = A00000000000000000000061 /* CryptoPairsWidget.appex */;
 			productType = "com.apple.product-type.app-extension";
 		};
+		C00000000000000000000006 /* CryptoPairsTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = C00000000000000000000007;
+			buildPhases = (
+				D00000000000000000000008 /* Sources */,
+				D00000000000000000000009 /* Resources */,
+			);
+			buildRules = ();
+			dependencies = ();
+			name = CryptoPairsTests;
+			productName = CryptoPairsTests;
+			productReference = A00000000000000000000062 /* CryptoPairsTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -232,6 +265,7 @@
 			projectRoot = "";
 			targets = (
 				C00000000000000000000001 /* CryptoPairs */,
+				C00000000000000000000006 /* CryptoPairsTests */,
 				C00000000000000000000002 /* CryptoPairsWidget */,
 			);
 		};
@@ -254,6 +288,14 @@
 			files = (
 				B00000000000000000000052 /* PrivacyInfo.xcprivacy in Resources */,
 				B00000000000000000000054 /* Translations.xcstrings in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		D00000000000000000000009 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B10000000000000000000027 /* Translations.xcstrings in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -295,6 +337,27 @@
 				B00000000000000000000040 /* CryptoPairsWidget.swift in Sources */,
 				B00000000000000000000041 /* WidgetIntents.swift in Sources */,
 				B00000000000000000000042 /* WidgetLayout.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		D00000000000000000000008 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B10000000000000000000011 /* PriceStore.swift in Sources */,
+				B10000000000000000000012 /* ContentView.swift in Sources */,
+				B10000000000000000000013 /* PairEditorView.swift in Sources */,
+				B10000000000000000000014 /* SettingsView.swift in Sources */,
+				B10000000000000000000015 /* PairDetailView.swift in Sources */,
+				B10000000000000000000020 /* Models.swift in Sources */,
+				B10000000000000000000021 /* SharedStore.swift in Sources */,
+				B10000000000000000000022 /* KrakenAPI.swift in Sources */,
+				B10000000000000000000023 /* PriceRefresh.swift in Sources */,
+				B10000000000000000000024 /* PriceChart.swift in Sources */,
+				B10000000000000000000025 /* YahooAPI.swift in Sources */,
+				B10000000000000000000026 /* Localization.swift in Sources */,
+				B10000000000000000000032 /* WidgetLayout.swift in Sources */,
+				B10000000000000000000063 /* ScreenTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -458,12 +521,45 @@
 			};
 			name = Release;
 		};
+		F00000000000000000000007 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(CRYPTOPAIRS_BUNDLE_ID).tests";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		F00000000000000000000008 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(CRYPTOPAIRS_BUNDLE_ID).tests";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
 		C00000000000000000000003 = {isa = XCConfigurationList; buildConfigurations = (F00000000000000000000001, F00000000000000000000002, ); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
 		C00000000000000000000004 = {isa = XCConfigurationList; buildConfigurations = (F00000000000000000000003, F00000000000000000000004, ); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
 		C00000000000000000000005 = {isa = XCConfigurationList; buildConfigurations = (F00000000000000000000005, F00000000000000000000006, ); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		C00000000000000000000007 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				F00000000000000000000007 /* Debug */,
+				F00000000000000000000008 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
 /* End XCConfigurationList section */
 	};
 	rootObject = A00000000000000000000001 /* Project object */;

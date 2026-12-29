@@ -5,6 +5,12 @@ import WidgetKit
 struct WidgetChecks {
     static func main() {
         for family: WidgetFamily in [.systemMedium, .systemLarge] {
+            let control = WidgetPage.controlSize(family: family)
+            precondition(control == (family == .systemMedium ? 36 : 44))
+            let rows = WidgetPage.capacity(family: family, textSize: .large)
+            let accessible = WidgetPage.capacity(family: family, textSize: .accessibility5)
+            precondition(rows == (family == .systemMedium ? 4 : 6))
+            precondition(accessible == (family == .systemMedium ? 1 : 2))
             for count in [0, 1, 5, 7, 200] {
                 for selection in [Int.min, 0, 1, 5, Int.max] {
                     let prepared = WidgetPage.indices(total: count, selection: selection, family: family)
@@ -44,9 +50,19 @@ struct WidgetChecks {
                                                retryStorage: false, historyDates: [staleChartAt, chartExpiresAt, .distantPast],
                                                calendar: calendar)
             precondition(chart.dates == [now, staleChartAt, midnight, chartExpiresAt] && chart.policy == .never)
+            let busy = WidgetTimelineSchedule(now: now, timestamps: [], refreshAvailableAt: nil,
+                                              retryStorage: false, busyUntil: now + 60)
+            precondition(busy.dates == [now, now + 60] && busy.policy == .after(now + 15))
+            let expiring = WidgetTimelineSchedule(now: now, timestamps: [], refreshAvailableAt: nil,
+                                                  retryStorage: false, busyUntil: now + 5)
+            precondition(expiring.policy == .after(now + 5))
+            let expired = WidgetTimelineSchedule(now: now, timestamps: [], refreshAvailableAt: nil,
+                                                 retryStorage: false, busyUntil: now)
+            precondition(expired.dates == [now] && expired.policy == .never)
             let failure = WidgetTimelineSchedule(now: now, timestamps: [], refreshAvailableAt: nil, retryStorage: true)
             precondition(failure.dates == [now] && failure.policy == .after(now.addingTimeInterval(1800)))
         }
+        print("Passed 19 21 31 widget busy reload, adaptive capacities and control sizes.")
         print("Passed widget page bounds, Dynamic Type variants, cooldown, midnight and storage retry checks.")
     }
 }

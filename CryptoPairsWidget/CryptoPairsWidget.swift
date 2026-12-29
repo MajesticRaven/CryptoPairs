@@ -1,5 +1,6 @@
 import SwiftUI
 import WidgetKit
+import os
 
 private struct WidgetPriceRow: Identifiable {
     let id: String
@@ -13,6 +14,12 @@ private struct WidgetPriceRow: Identifiable {
     let movement: PriceMovement
     let error: LocalizedMessage?
     var history: PriceHistory
+    var delayedLeg = false
+    var yahooRetry: Date?
+
+    func oldMarket(at date: Date) -> Bool {
+        marketAt.map { date.timeIntervalSince($0) > Quote.marketGrace } ?? false
+    }
 }
 
 private struct PriceWidgetEntry: TimelineEntry {
@@ -22,7 +29,8 @@ private struct PriceWidgetEntry: TimelineEntry {
     let page: Int
     let refreshAvailableAt: Date?
     let message: LocalizedMessage?
-    let storageError: LocalizedMessage?
+    var storageError: LocalizedMessage?
+    var busyUntil: Date?
     let language: AppLanguage
 
     static func preview(for family: WidgetFamily) -> PriceWidgetEntry {
@@ -83,6 +91,7 @@ private struct PriceWidgetEntry: TimelineEntry {
 }
 
 private struct PriceWidgetProvider: TimelineProvider {
+    private static let recent = OSAllocatedUnfairLock(initialState: [WidgetFamily: PriceWidgetEntry]())
     func placeholder(in context: Context) -> PriceWidgetEntry {
         .preview(for: context.family)
     }
@@ -96,13 +105,14 @@ private struct PriceWidgetProvider: TimelineProvider {
         let entry = readEntry(for: context.family)
         let timestamps = entry.rows.values.flatMap { [$0.receivedAt, $0.marketAt].compactMap { $0 } }
         let historyDates = entry.rows.values.flatMap { row -> [Date] in
+            if let date = row.marketAt { return [date.addingTimeInterval(Quote.marketGrace + 1)] }
             let history = row.history
-            guard history.points.count >= 2, let latest = history.points.last?.date else { return [] }
+            guard let latest = history.points.last?.date else { return [] }
             // Schedule just after the inclusive cutoffs for the percentage and the last chart point.
             return [latest.addingTimeInterval(601), latest.addingTimeInterval(86_401)]
         }
         let schedule = WidgetTimelineSchedule(now: entry.date, timestamps: timestamps, refreshAvailableAt: entry.refreshAvailableAt,
-                                              retryStorage: entry.storageError != nil, historyDates: historyDates)
+                                              retryStorage: entry.storageError != nil, historyDates: historyDates, busyUntil: entry.busyUntil)
         let entries = schedule.dates.map { date in
             guard date > entry.date else { return entry }
             var copy = entry
@@ -121,7 +131,10 @@ private struct PriceWidgetProvider: TimelineProvider {
         let language = AppLanguage.current
         do {
             let store = try SharedStore()
-            let snapshot = try store.readSnapshot(pageScope: family == .systemMedium ? .medium : .large)
+            let snapshot = try store.readSnapshot(pageScope: family == .systemMedium ? .medium : .large,
+                                                  visibleIndices: { total, page in
+                WidgetPage.indices(total: total, selection: page, family: family)
+            })
             let cache = snapshot.cache
             let date = Date()
             let pairs = snapshot.settings.pairs
@@ -143,20 +156,35 @@ private struct PriceWidgetProvider: TimelineProvider {
                     isYahooMarket: pair.isYahooMarket,
                     movement: quote?.movement ?? .unknown,
                     error: cache.errors[key],
-                    history: PriceHistory(route: route, cache: snapshot.history, quote: quote, now: date)
+                    history: PriceHistory(route: route, cache: snapshot.history, quote: quote, now: date),
+                    delayedLeg: quote?.hasDelayedLeg == true,
+                    yahooRetry: pair.isYahooMarket && !snapshot.yahooBlocked ? snapshot.yahooNextRequestAt : nil
                 )
             }
-            return PriceWidgetEntry(
+            let entry = PriceWidgetEntry(
                 date: date,
                 rows: rows,
                 pairCount: pairs.count,
                 page: snapshot.page,
-                refreshAvailableAt: !pairs.isEmpty && pairs.allSatisfy(\.isYahooMarket) ? snapshot.yahooNextRequestAt : nil,
+                refreshAvailableAt: !snapshot.yahooBlocked && !pairs.isEmpty && pairs.allSatisfy(\.isYahooMarket) ? snapshot.yahooNextRequestAt : nil,
                 message: cache.message,
                 storageError: nil,
+                busyUntil: snapshot.widgetBusyUntil,
                 language: language
             )
+            Self.recent.withLock { $0[family] = entry }
+            return entry
         } catch {
+            if case PriceError.storageBusy = error, var saved = Self.recent.withLock({ $0[family] }) {
+                saved.date = Date()
+                saved.storageError = PriceError.storageBusy.message
+                saved.rows = saved.rows.mapValues { row in
+                    var current = row
+                    current.history = row.history.aged(to: saved.date)
+                    return current
+                }
+                return saved
+            }
             return PriceWidgetEntry(
                 date: Date(),
                 rows: [:],
@@ -199,8 +227,20 @@ private struct PriceWidgetView: View {
         return date
     }
 
+    private var busy: Bool { (entry.busyUntil ?? .distantPast) > entry.date }
+
+    private var controlSize: CGFloat { WidgetPage.controlSize(family: family) }
+
+    private var coverage: ChartCoverage {
+        ChartCoverage.visible(visibleRows.filter { !$0.isYahooMarket }.map(\.history))
+    }
+
+    private func hasWarning(_ row: WidgetPriceRow) -> Bool {
+        row.error != nil || row.oldMarket(at: entry.date) || row.delayedLeg
+    }
+
     private var hasWarning: Bool {
-        entry.message != nil || visibleRows.contains { $0.error != nil }
+        entry.storageError != nil || entry.message != nil || visibleRows.contains(where: hasWarning)
     }
 
     private var warningTitle: String {
@@ -220,13 +260,18 @@ private struct PriceWidgetView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .containerBackground(Color(uiColor: .systemGroupedBackground), for: .widget)
-        .widgetURL(URL(string: "cryptopairs://pairs"))
+        .widgetURL(PairLink.list)
     }
 
     private var priceList: some View {
         VStack(spacing: family == .systemMedium ? 3 : 6) {
             ForEach(visibleRows) { row in
-                priceRow(row)
+                Link(destination: UUID(uuidString: row.id).map(PairLink.url(for:)) ?? PairLink.list) {
+                    priceRow(row)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(accessibilityLabel(row))
+                .accessibilityValue(accessibilityValue(row))
             }
         }
         .frame(maxHeight: .infinity)
@@ -236,28 +281,45 @@ private struct PriceWidgetView: View {
     private func priceRow(_ row: WidgetPriceRow) -> some View {
         Group {
             if textSize.isAccessibilitySize {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        pairLabel(row)
-                        Spacer(minLength: 0)
-                        sparkline(row)
-                            .frame(width: 64, height: 22)
-                    }
+                VStack(alignment: .leading, spacing: 2) {
+                    pairLabel(row)
                     price(row)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .dynamicTypeSize(...DynamicTypeSize.accessibility1)
             } else {
-                HStack(alignment: .center, spacing: 5) {
-                    pairLabel(row)
-                    Spacer(minLength: 0)
-                    sparkline(row)
-                        .frame(width: family == .systemMedium ? 34 : 48, height: family == .systemMedium ? 18 : 20)
-                    price(row)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 5) {
+                        pairLabel(row)
+                        Spacer(minLength: 0)
+                        sparkline(row)
+                            .frame(width: family == .systemMedium ? 36 : 48, height: 18)
+                        price(row)
+                    }
+                    HStack(spacing: 4) {
+                        pairLabel(row)
+                        Spacer(minLength: 0)
+                        price(row)
+                    }
+                    if family == .systemLarge || rowsPerPage <= 2 {
+                        VStack(alignment: .leading, spacing: 0) {
+                            pairLabel(row)
+                            price(row)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .dynamicTypeSize(...DynamicTypeSize.large)
+                    } else {
+                        HStack(spacing: 3) {
+                            pairLabel(row)
+                            Spacer(minLength: 0)
+                            price(row)
+                        }
+                        .dynamicTypeSize(...DynamicTypeSize.small)
+                    }
                 }
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, family == .systemMedium && !textSize.isAccessibilitySize ? 2 : 4)
+        .padding(.horizontal, 7)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background {
             RoundedRectangle(cornerRadius: 12)
@@ -274,8 +336,7 @@ private struct PriceWidgetView: View {
                 .padding(.vertical, family == .systemMedium ? 6 : 8)
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(accessibilityLabel(row))
-        .accessibilityValue(accessibilityValue(row))
+        .contentShape(Rectangle())
     }
 
     private func pairLabel(_ row: WidgetPriceRow) -> some View {
@@ -290,7 +351,7 @@ private struct PriceWidgetView: View {
     }
 
     private func rowAccent(_ row: WidgetPriceRow) -> Color {
-        if row.error != nil { return .orange }
+        if hasWarning(row) { return .orange }
         switch row.movement {
         case .up, .down: return priceColor(row)
         case .unchanged, .unknown: return .blue
@@ -303,8 +364,7 @@ private struct PriceWidgetView: View {
                 Group {
                     if let date = row.marketAt {
                         if Calendar.current.isDate(date, inSameDayAs: entry.date) {
-                            Text(date, format: .dateTime.locale(tr.language.locale)
-                                .hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
+                            Text(PriceFormat.clock(date, seconds: false))
                         } else {
                             Text(date, format: .dateTime.locale(tr.language.locale)
                                 .day(.twoDigits).month(.twoDigits))
@@ -318,10 +378,10 @@ private struct PriceWidgetView: View {
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
-            } else if row.history.points.count >= 2 {
+            } else if !row.history.points.isEmpty {
                 PriceSparkline(points: row.history.points, referenceDate: row.history.referenceDate)
             } else {
-                Text("—")
+                Text(row.history.isQueued ? tr("chart.queueShort") : "—")
                     .font(.caption)
                     .foregroundStyle(.tertiary)
             }
@@ -342,7 +402,19 @@ private struct PriceWidgetView: View {
 
     private func accessibilityValue(_ row: WidgetPriceRow) -> String {
         var descriptions: [String] = []
-        if let error = row.error { descriptions.append(tr(error)) }
+        if let error = row.error {
+            descriptions.append(tr(error))
+            if let retry = row.yahooRetry, retry > entry.date {
+                descriptions.append(tr("widget.yahooAvailable", PriceFormat.time(retry, language: tr.language)))
+            }
+        }
+        if row.oldMarket(at: entry.date) { descriptions.append(tr("quote.oldMarket")) }
+        if row.delayedLeg { descriptions.append(tr("quote.skew")) }
+        if row.history.hasGaps { descriptions.append(tr("chart.gaps")) }
+        if row.history.isQueued { descriptions.append(tr("chart.queued")) }
+        if let latest = row.history.points.last?.date {
+            descriptions.append(tr("chart.lastPoint", PriceFormat.time(latest, language: tr.language)))
+        }
         if row.isYahooMarket, let date = row.marketAt {
             descriptions.append(tr("widget.marketTime", PriceFormat.time(date, language: tr.language)))
         }
@@ -369,8 +441,8 @@ private struct PriceWidgetView: View {
 
     private func price(_ row: WidgetPriceRow) -> some View {
         HStack(spacing: 3) {
-            if row.error != nil && row.receivedAt != nil {
-                Image(systemName: "exclamationmark.circle")
+            if hasWarning(row) {
+                Image(systemName: row.oldMarket(at: entry.date) || row.delayedLeg ? "clock.badge.exclamationmark" : "exclamationmark.circle")
                     .font(.caption2)
                     .foregroundStyle(.orange)
             }
@@ -401,18 +473,21 @@ private struct PriceWidgetView: View {
 
     private var status: some View {
         HStack(spacing: 4) {
-            if hasWarning {
+            if busy {
+                Text(tr("widget.busy"))
+                    .accessibilityLabel(tr("error.refreshBusy"))
+            } else if hasWarning {
                 Image(systemName: "exclamationmark.circle.fill")
                     .foregroundStyle(.orange)
                     .accessibilityLabel(warningTitle)
-                    .accessibilityHint(entry.message.map { tr($0) } ?? tr("widget.openApp"))
+                    .accessibilityHint((entry.storageError ?? entry.message).map { tr($0) } ?? tr("widget.openApp"))
             }
             if page.count > 1 {
                 pageControls
-            } else if visibleRows.contains(where: { $0.history.isComplete && $0.history.points.count >= 2 }) {
+            } else if !busy && coverage == .full {
                 Text(tr("chart.hoursShort"))
                     .accessibilityLabel(tr("widget.chartWindow"))
-            } else if visibleRows.contains(where: { $0.history.points.count >= 2 }) {
+            } else if !busy && coverage == .partial {
                 Text(tr("chart.partial"))
                     .accessibilityLabel(tr("widget.partialHistory"))
             } else if oldestQuoteAt == nil && !entry.rows.isEmpty {
@@ -427,11 +502,13 @@ private struct PriceWidgetView: View {
             Spacer(minLength: 4)
             if let date = oldestQuoteAt {
                 Label {
-                    if Calendar.current.isDate(date, inSameDayAs: entry.date) {
-                        Text(date, format: .dateTime.locale(tr.language.locale)
-                            .hour(.twoDigits(amPM: .omitted)).minute(.twoDigits).second(.twoDigits))
-                    } else {
-                        Text(PriceFormat.time(date, language: tr.language))
+                    ViewThatFits(in: .horizontal) {
+                        Text(PriceFormat.timestamp(date, now: entry.date, language: tr.language))
+                        if Calendar.current.isDate(date, inSameDayAs: entry.date) {
+                            Text(PriceFormat.clock(date, seconds: false))
+                        } else {
+                            Text(date, format: .dateTime.locale(tr.language.locale).day(.twoDigits).month(.twoDigits).year(.twoDigits))
+                        }
                     }
                 } icon: {
                     Image(systemName: "clock")
@@ -439,11 +516,12 @@ private struct PriceWidgetView: View {
                 .monospacedDigit()
                 .accessibilityLabel(tr("widget.earliestCheck", PriceFormat.time(date, language: tr.language)))
             }
-            Button(intent: RefreshPricesIntent()) {
+            Button(intent: RefreshPricesIntent(rowsPerPage: rowsPerPage, largeWidget: family == .systemLarge)) {
                 Image(systemName: waitingUntil == nil ? "arrow.clockwise" : "hourglass")
                     .font(.system(size: 12, weight: .semibold))
-                    .frame(width: 24, height: 24)
+                    .frame(width: controlSize, height: controlSize)
                     .background(.blue.opacity(0.12), in: Circle())
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .foregroundStyle(waitingUntil == nil ? Color.blue : Color.secondary)
@@ -451,6 +529,7 @@ private struct PriceWidgetView: View {
             .disabled(waitingUntil != nil)
         }
         .font(.caption2)
+        .dynamicTypeSize(...DynamicTypeSize.xxLarge)
         .foregroundStyle(.secondary)
         .lineLimit(1)
         .minimumScaleFactor(0.8)
@@ -460,15 +539,18 @@ private struct PriceWidgetView: View {
         HStack(spacing: 2) {
             Button(intent: ChangeWidgetPageIntent(delta: -1, rowsPerPage: rowsPerPage, largeWidget: family == .systemLarge)) {
                 Image(systemName: "chevron.left")
-                    .frame(width: 22, height: 24)
+                    .frame(width: controlSize, height: controlSize)
+                    .contentShape(Rectangle())
             }
             .accessibilityLabel(tr("widget.previousPairs"))
             Text("\(page.index + 1)/\(page.count)")
                 .monospacedDigit()
                 .accessibilityLabel(tr("widget.page", page.index + 1, page.count))
+                .accessibilityValue(coverage == .partial ? tr("widget.partialHistory") : coverage == .full ? tr("widget.chartWindow") : "")
             Button(intent: ChangeWidgetPageIntent(delta: 1, rowsPerPage: rowsPerPage, largeWidget: family == .systemLarge)) {
                 Image(systemName: "chevron.right")
-                    .frame(width: 22, height: 24)
+                    .frame(width: controlSize, height: controlSize)
+                    .contentShape(Rectangle())
             }
             .accessibilityLabel(tr("widget.nextPairs"))
         }

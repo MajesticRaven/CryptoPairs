@@ -6,10 +6,37 @@ extension MarketHistory {
     }
 }
 
+enum HistoryQueue {
+    // At most one extra turn for visible rows. Follow it with the oldest
+    // eligible market, even on a list too large to warm within five minutes.
+    static func next(ids: Set<String>, visible: Set<String>, cache: HistoryCache, now: Date) -> [String] {
+        func last(_ id: String) -> Date {
+            let history = cache.markets[id]
+            return max(history?.fetchedAt ?? .distantPast, history?.retryAt ?? .distantPast)
+        }
+        let ready = ids.filter { cache.markets[$0]?.shouldRefresh(at: now) ?? true }.sorted {
+            let left = last($0), right = last($1)
+            return left == right ? $0 < $1 : left < right
+        }
+        guard let priority = ready.firstIndex(where: visible.contains), priority > 0 else { return ready }
+        // Persist the most recent priority grant so scrolling or changing
+        // widget pages cannot repeatedly skip the oldest market.
+        if let grant = ids.compactMap({ cache.markets[$0]?.priorityTurnAt }).max(),
+           !ids.contains(where: { (cache.markets[$0]?.fetchedAt ?? .distantPast) > grant }) {
+            return ready
+        }
+        var queue = ready
+        queue.insert(queue.remove(at: priority), at: 0)
+        return queue
+    }
+}
+
 struct PriceRefresh {
     let store: SharedStore
     var leaseTimeout: Duration = .seconds(30)
     var onKrakenQuotes: (@Sendable (QuoteCache) async -> Void)?
+    var onBatch: (@Sendable (Int, Int) async -> Void)?
+    var visiblePairs: [TrackedPair] = []
 
     func refresh(updateCatalog: Bool, historyPair: TrackedPair? = nil, reuseInFlight: Bool = false,
                  includeKraken: Bool = true, loadMissingCatalog: Bool = false) async throws {
@@ -42,6 +69,8 @@ struct PriceRefresh {
         defer { store.endRefresh(descriptor) }
         try store.setCompletedFullRefresh(false, descriptor: descriptor)
         guard try store.readSettings().pairs.contains(pair), let catalog = try store.readCatalog() else { return }
+        do { try store.checkKrakenBudget() }
+        catch PriceError.krakenBudget { return }
         try await loadHistory(catalog: catalog, pairs: [pair], historyPair: pair, api: KrakenAPI(store: store))
     }
 
@@ -62,18 +91,21 @@ struct PriceRefresh {
 
     private func refreshKraken(pairs: [TrackedPair], updateCatalog: Bool, historyPair: TrackedPair?, attemptedAt: Date) async throws {
         guard !pairs.isEmpty else { return }
+        do { try store.checkKrakenBudget() }
+        catch PriceError.krakenBudget { return }
         var catalog = try store.readCatalog()
         let api = KrakenAPI(store: store)
         var catalogWarning: LocalizedMessage?
         var fetchedCatalog = false
-        let catalogExpired = catalog.map { Date().timeIntervalSince($0.fetchedAt) >= 86_400 } ?? true
+        let catalogExpired = catalog.map { $0.incomplete || attemptedAt.timeIntervalSince($0.fetchedAt) >= 86_400 } ?? true
+        let unresolved = pairs.contains { catalog?.route(for: $0, includingUnavailable: true) == nil }
         let catalogRetryAt = catalog?.retryAt ?? .distantPast
         if updateCatalog && catalogExpired && catalogRetryAt > attemptedAt {
             catalogWarning = LocalizedMessage("error.catalogRetry", .date(catalogRetryAt))
         }
-        if (catalog == nil || (updateCatalog && catalogExpired)) && catalogRetryAt <= attemptedAt {
+        if (catalog == nil || ((updateCatalog || unresolved) && catalogExpired)) && catalogRetryAt <= attemptedAt {
             do {
-                let freshCatalog = try await fetchCatalog(api: api, preserving: catalog)
+                let freshCatalog = try await api.fetchCatalog(preserving: catalog)
                 try Task.checkCancellation()
                 try store.saveCatalog(freshCatalog)
                 catalog = freshCatalog
@@ -98,18 +130,20 @@ struct PriceRefresh {
             try saveKrakenFailure(PriceError.catalogUnavailable, pairs: pairs, attemptedAt: attemptedAt)
             return
         }
-        let canProbe = (catalog.retryAt ?? .distantPast) <= attemptedAt
+        // An incomplete catalog can schedule its next download. That must
+        // not postpone a preferred ticker probe that was already due.
+        let canProbe = catalogRetryAt <= attemptedAt
         var requested = Set(catalog.uniqueMarketIDs(for: pairs, includingUnavailable: canProbe))
-        var loaded = try await loadPrices(catalog: catalog, marketIDs: requested, api: api)
-        if case .unknownMarket? = loaded.failure, updateCatalog, canProbe, !fetchedCatalog {
+        var loaded = try await loadPrices(catalog: catalog, pairs: pairs, marketIDs: requested, api: api)
+        if case .unknownMarket? = loaded.failure, updateCatalog || catalogExpired, canProbe, !fetchedCatalog {
             do {
-                let fresh = try await fetchCatalog(api: api, preserving: catalog)
+                let fresh = try await api.fetchCatalog(preserving: catalog)
                 try Task.checkCancellation()
                 try store.saveCatalog(fresh)
                 catalog = fresh
                 catalogWarning = nil
                 requested = Set(fresh.uniqueMarketIDs(for: pairs, includingUnavailable: true))
-                loaded = try await loadPrices(catalog: fresh, marketIDs: requested, api: api, existing: loaded)
+                loaded = try await loadPrices(catalog: fresh, pairs: pairs, marketIDs: requested, api: api, existing: loaded)
             } catch let error as PriceError {
                 if case .rateLimited = error {
                     loaded.failure = error
@@ -132,11 +166,12 @@ struct PriceRefresh {
             guard !fallback.isEmpty else { break }
             requested.formUnion(fallback)
             let earlierFailure = loaded.failure
-            loaded = try await loadPrices(catalog: catalog, marketIDs: fallback, api: api, existing: loaded)
+            loaded = try await loadPrices(catalog: catalog, pairs: pairs, marketIDs: fallback, api: api, existing: loaded)
             catalog = try await reconcileTickerAvailability(&loaded, catalog: catalog, api: api)
             rejected.formUnion(loaded.unknownIDs.intersection(catalog.unavailableTickerIDs))
             loaded.failure = loaded.failure ?? earlierFailure
         }
+        if catalog.incomplete { catalogWarning = LocalizedMessage("error.catalogPartial") }
         let failureMessage = loaded.failure?.message
         try Task.checkCancellation()
         var quotes: [String: Quote] = [:]
@@ -152,8 +187,10 @@ struct PriceRefresh {
                 errors[id] = failureMessage ?? LocalizedMessage("error.krakenMissingPrice")
                 continue
             }
+            let latest = route.marketIDs.compactMap { loaded.receivedDates[$0] }.max() ?? receivedAt
             quotes[id] = Quote(value: value, receivedAt: receivedAt, isCalculated: route.isCalculated,
-                               marketIDs: route.marketIDs)
+                               marketIDs: route.marketIDs,
+                               receiptSkew: route.marketIDs.count > 1 ? latest.timeIntervalSince(receivedAt) : nil)
         }
         let unresolvedFailure: LocalizedMessage?
         if case .unknownMarket? = loaded.failure, errors.isEmpty {
@@ -179,7 +216,13 @@ struct PriceRefresh {
     }
 
     private func refreshYahoo(pairs: [TrackedPair], attemptedAt: Date) async throws {
-        guard !pairs.isEmpty, try store.reserveYahooRequest() else { return }
+        guard !pairs.isEmpty else { return }
+        do {
+            guard try store.reserveYahooRequest() else { return }
+        } catch PriceError.yahooBudget {
+            // The snapshot shows the provider warning until the budget can be read.
+            return
+        }
         var quotes: [String: Quote] = [:]
         var errors: [String: LocalizedMessage] = [:]
         do {
@@ -189,12 +232,11 @@ struct PriceRefresh {
             }
             try store.recordYahooSuccess()
         } catch is CancellationError {
-            if try store.recordYahooCancellation() {
-                let message = LocalizedMessage("error.yahooCanceled")
-                let canceledErrors = Dictionary(uniqueKeysWithValues: pairs.map { ($0.id.uuidString, message) })
-                try store.saveQuotes([:], for: pairs, errors: canceledErrors, message: nil,
-                                     attemptedAt: attemptedAt, updateMessage: false)
-            }
+            _ = try store.recordYahooCancellation()
+            let message = LocalizedMessage("error.yahooCanceled")
+            let canceledErrors = Dictionary(uniqueKeysWithValues: pairs.map { ($0.id.uuidString, message) })
+            try store.saveQuotes([:], for: pairs, errors: canceledErrors, message: nil,
+                                 attemptedAt: attemptedAt, updateMessage: false, completingCancellation: true)
             throw CancellationError()
         } catch let error as PriceError {
             let requestedDate: Date?
@@ -224,23 +266,22 @@ struct PriceRefresh {
             marketIDs = Set(catalog.uniqueMarketIDs(for: pairs))
             requestCount = 1
         }
-        let stale = marketIDs.filter { cache.markets[$0]?.shouldRefresh(at: now) ?? true }
-        guard !stale.isEmpty else { return }
-        let markets = catalog.markets.filter { stale.contains($0.id) }.sorted { left, right in
-            let leftDate = max(cache.markets[left.id]?.fetchedAt ?? .distantPast, cache.markets[left.id]?.retryAt ?? .distantPast)
-            let rightDate = max(cache.markets[right.id]?.fetchedAt ?? .distantPast, cache.markets[right.id]?.retryAt ?? .distantPast)
-            return leftDate == rightDate ? left.id < right.id : leftDate < rightDate
-        }
-        for market in markets.prefix(requestCount) {
+        let visible = Set(catalog.uniqueMarketIDs(for: visiblePairs))
+        let queue = HistoryQueue.next(ids: marketIDs, visible: visible, cache: cache, now: now)
+        let priority = historyPair == nil && queue.first != HistoryQueue.next(ids: marketIDs, visible: [], cache: cache, now: now).first
+        for id in queue.prefix(requestCount) {
+            guard let market = catalog.markets.first(where: { $0.id == id }) else { continue }
             try Task.checkCancellation()
             do {
-                let history = try await api.fetchHistory(market: market, previous: cache.markets[market.id])
+                var history = try await api.fetchHistory(market: market, previous: cache.markets[market.id])
+                if priority { history.priorityTurnAt = history.fetchedAt }
                 try Task.checkCancellation()
                 try store.saveHistory(history, for: market.id)
             } catch let error as PriceError {
                 try Task.checkCancellation()
                 var saved = cache.markets[market.id] ?? MarketHistory(points: [], fetchedAt: .distantPast)
                 saved.error = error.message
+                saved.priorityTurnAt = priority ? Date() : nil
                 let retry = Date().addingTimeInterval(120)
                 if case .rateLimited(let retryAt) = error {
                     saved.retryAt = max(retryAt, retry)
@@ -251,13 +292,6 @@ struct PriceRefresh {
                 try store.saveHistory(saved, for: market.id)
             }
         }
-    }
-
-    private func fetchCatalog(api: KrakenAPI, preserving previous: MarketCatalog?) async throws -> MarketCatalog {
-        let fresh = try await api.fetchCatalog()
-        guard let previous, !previous.unavailableTickerIDs.isEmpty else { return fresh }
-        let unavailable = previous.unavailableTickerIDs.intersection(fresh.markets.map(\.id))
-        return fresh.withAvailability(unavailable: unavailable, retryAt: unavailable.isEmpty ? nil : previous.retryAt)
     }
 
     private func postponeCatalogRefresh(_ catalog: MarketCatalog) throws -> MarketCatalog {
@@ -288,11 +322,18 @@ struct PriceRefresh {
                 loaded.failure = error
             }
         }
+        let missing = catalog.missingTickerIDs.union(loaded.omissions).subtracting(loaded.prices.keys)
+        let repeated = catalog.missingTickerIDs.intersection(loaded.omissions)
+        if !repeated.isEmpty {
+            unavailable.formUnion(repeated)
+            retryAt = Date().addingTimeInterval(120)
+        }
+        loaded.omissions.removeAll()
         let recovered = unavailable.intersection(loaded.prices.keys)
         unavailable.subtract(recovered)
-        if !recovered.isEmpty && unavailable.isEmpty { retryAt = nil }
-        guard unavailable != catalog.unavailableTickerIDs || retryAt != catalog.retryAt else { return catalog }
-        let updated = catalog.withAvailability(unavailable: unavailable, retryAt: retryAt)
+        if !recovered.isEmpty && unavailable.isEmpty && !catalog.incomplete { retryAt = nil }
+        guard unavailable != catalog.unavailableTickerIDs || retryAt != catalog.retryAt || missing != catalog.missingTickerIDs else { return catalog }
+        let updated = catalog.withAvailability(unavailable: unavailable, retryAt: retryAt, missing: missing)
         try Task.checkCancellation()
         try store.saveCatalog(updated)
         return updated
@@ -302,6 +343,7 @@ struct PriceRefresh {
         var prices: [String: Decimal] = [:]
         var receivedDates: [String: Date] = [:]
         var unknownIDs: Set<String> = []
+        var omissions: Set<String> = []
         var failure: PriceError?
 
         var isRateLimited: Bool {
@@ -318,11 +360,29 @@ struct PriceRefresh {
         }
     }
 
-    private func loadPrices(catalog: MarketCatalog, marketIDs: Set<String>, api: KrakenAPI,
+    static func orderedMarkets(_ markets: [Market], catalog: MarketCatalog, pairs: [TrackedPair]) -> [Market] {
+        guard markets.count > 50 else { return markets }
+        let lookup = Dictionary(markets.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var ordered: [Market] = []
+        var placed: Set<String> = []
+        for pair in pairs {
+            guard let ids = catalog.route(for: pair)?.marketIDs, ids.count == 2 else { continue }
+            for id in ids where !placed.contains(id) {
+                if let market = lookup[id] {
+                    ordered.append(market)
+                    placed.insert(id)
+                }
+            }
+        }
+        return ordered + markets.filter { !placed.contains($0.id) }
+    }
+
+    private func loadPrices(catalog: MarketCatalog, pairs: [TrackedPair], marketIDs: Set<String>, api: KrakenAPI,
                             existing: PriceBatch = PriceBatch()) async throws -> PriceBatch {
         // Kraken keys both ticker requests and responses by market identity. On a catalog
         // retry, keep prices already returned for those IDs within this same refresh.
-        let markets = catalog.markets.filter { marketIDs.contains($0.id) && existing.prices[$0.id] == nil }
+        let pending = catalog.markets.filter { marketIDs.contains($0.id) && existing.prices[$0.id] == nil }
+        let markets = Self.orderedMarkets(pending, catalog: catalog, pairs: pairs)
         var loaded = existing
         loaded.failure = nil
         loaded.unknownIDs = []
@@ -332,6 +392,7 @@ struct PriceRefresh {
             do {
                 let values = try await api.fetchPrices(markets: batch)
                 loaded.merge(values)
+                loaded.omissions.formUnion(batch.map(\.id).filter { values[$0] == nil })
             } catch let error as PriceError {
                 switch error {
                 case .rateLimited:
@@ -344,6 +405,10 @@ struct PriceRefresh {
                 default:
                     if loaded.failure == nil { loaded.failure = error }
                 }
+            }
+            if markets.count > 50 {
+                try Task.checkCancellation()
+                await onBatch?(start / 50 + 1, (markets.count + 49) / 50)
             }
         }
         try Task.checkCancellation()

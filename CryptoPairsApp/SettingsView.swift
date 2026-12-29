@@ -7,6 +7,12 @@ struct SettingsView: View {
     @Binding var language: AppLanguage
     @State private var selectedInterval = 10
     @State private var customInterval = "10"
+    @State private var loadedInterval = false
+    @State private var discardPending = false
+
+    private var hasUnsavedInterval: Bool {
+        selectedInterval == -1 && customValue != prices.settings.refreshInterval
+    }
     @State private var saveError: LocalizedMessage?
     @State private var isSaving = false
     private let presets = [5, 10, 15, 30, 60]
@@ -69,6 +75,9 @@ struct SettingsView: View {
                             }
                         }
                         .disabled(customValue == nil)
+                        if hasUnsavedInterval {
+                            Button(tr("settings.discard"), role: .destructive) { discardPending = true }
+                        }
                         if customValue == nil {
                             Text(tr(intervalHint))
                                 .font(.footnote)
@@ -172,8 +181,16 @@ struct SettingsView: View {
                 Text(saveError.map { tr($0) } ?? "")
             }
         }
-        .interactiveDismissDisabled(isSaving)
-        .onAppear(perform: loadSavedInterval)
+        .interactiveDismissDisabled(isSaving || hasUnsavedInterval)
+        .confirmationDialog(tr("settings.discardQuestion"), isPresented: $discardPending, titleVisibility: .visible) {
+            Button(tr("settings.discard"), role: .destructive) { dismiss() }
+            Button(tr("common.cancel"), role: .cancel) {}
+        }
+        .onAppear {
+            guard !loadedInterval else { return }
+            loadedInterval = true
+            loadSavedInterval()
+        }
         .onChange(of: prices.storageError) { _, error in
             if !prices.isReady, let error { saveError = error }
         }

@@ -41,13 +41,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Checked %@."
+            "value": "Received %@."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Проверено %@."
+            "value": "Получено %@."
           }
         }
       }
@@ -205,19 +205,53 @@
         }
       }
     },
+    "calculator.grouped": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Use %@ as a whole number"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Использовать целое число %@"
+          }
+        }
+      }
+    },
     "calculator.help": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Uses the saved price and excludes fees. The calculator doesn’t send requests."
+            "value": "A single comma or period is a decimal separator. Use spaces to group thousands. Uses the saved price without fees or network requests."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "По сохранённой цене, без комиссий. Калькулятор не отправляет запросы."
+            "value": "Одна запятая или точка отделяет дробную часть. Тысячи разделяйте пробелами. Расчёт по сохранённой цене без комиссий и сетевых запросов."
+          }
+        }
+      }
+    },
+    "calculator.interpreted": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Decimal amount %@"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Десятичное число %@"
           }
         }
       }
@@ -358,6 +392,23 @@
         }
       }
     },
+    "chart.gaps": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gaps over 10 min"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Пропуски более 10 мин"
+          }
+        }
+      }
+    },
     "chart.gestureHelp": {
       "extractionState": "manual",
       "localizations": {
@@ -439,6 +490,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "История проверена %@"
+          }
+        }
+      }
+    },
+    "chart.lastPoint": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Last point %@"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Последняя точка %@"
           }
         }
       }
@@ -545,6 +613,57 @@
         }
       }
     },
+    "chart.queueShort": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wait"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ждём"
+          }
+        }
+      }
+    },
+    "chart.queued": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Chart queued"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "График в очереди"
+          }
+        }
+      }
+    },
+    "chart.refresh": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Refresh this chart only"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Обновить только этот график"
+          }
+        }
+      }
+    },
     "chart.segment": {
       "extractionState": "manual",
       "localizations": {
@@ -619,13 +738,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "There isn’t enough data for a chart. Try refreshing the quote."
+            "value": "No recent candles yet. Try refreshing the chart."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Недостаточно данных для графика. Попробуйте обновить котировку."
+            "value": "Пока нет свежих свечей. Попробуйте обновить график."
           }
         }
       }
@@ -1180,13 +1299,30 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Name or symbol"
+            "value": "Ticker or popular currency name"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Название или символ"
+            "value": "Тикер или название популярной валюты"
+          }
+        }
+      }
+    },
+    "editor.select": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Select"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Выбрать"
           }
         }
       }
@@ -1255,6 +1391,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "Не удалось загрузить каталог Kraken."
+          }
+        }
+      }
+    },
+    "error.catalogPartial": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Some Kraken markets could not be read. Saved routes are kept until the next check."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Часть рынков Kraken не распознана. Их маршруты сохранены до следующей проверки."
           }
         }
       }
@@ -1408,6 +1561,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "Ошибка Kraken: %@"
+          }
+        }
+      }
+    },
+    "error.krakenBudget": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cannot read the Kraken request limit. Kraken checks are paused. Retry reading storage."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Не удалось прочитать лимит Kraken. Запросы к Kraken приостановлены. Повторите чтение хранилища."
           }
         }
       }
@@ -1571,13 +1741,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Pair unavailable. There’s no active market or rate through USD."
+            "value": "No active route. Open the app to check the market or edit this pair."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Пара недоступна: нет активного рынка или курса через USD."
+            "value": "Нет активного маршрута. Откройте приложение, чтобы проверить рынок или изменить пару."
           }
         }
       }
@@ -1633,23 +1803,6 @@
         }
       }
     },
-    "error.refreshBusy": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Another refresh is still running. Try again shortly."
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Обновление ещё не завершилось. Повторите попытку чуть позже."
-          }
-        }
-      }
-    },
     "error.quoteRemoved": {
       "extractionState": "manual",
       "localizations": {
@@ -1663,6 +1816,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "Эта котировка уже удалена."
+          }
+        }
+      }
+    },
+    "error.refreshBusy": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Another refresh is still running. Try again shortly."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Обновление ещё не завершилось. Повторите попытку чуть позже."
           }
         }
       }
@@ -1697,6 +1867,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "Общее хранилище недоступно. Повторите попытку."
+          }
+        }
+      }
+    },
+    "error.yahooBudget": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cannot read the Yahoo request limit. Yahoo checks are paused. Retry reading storage."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Не удалось прочитать лимит Yahoo. Запросы к Yahoo приостановлены. Повторите чтение хранилища."
           }
         }
       }
@@ -2217,13 +2404,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Checked"
+            "value": "Received"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Проверено"
+            "value": "Получено"
           }
         }
       }
@@ -2302,13 +2489,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Last price check"
+            "value": "Price received"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Последняя проверка цены"
+            "value": "Цена получена"
           }
         }
       }
@@ -2432,6 +2619,23 @@
         }
       }
     },
+    "quote.oldMarket": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Market quote over 4 days old"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Биржевая цена старше 4 дней"
+          }
+        }
+      }
+    },
     "quote.price": {
       "extractionState": "manual",
       "localizations": {
@@ -2506,13 +2710,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Tap refresh to check."
+            "value": "Checks on opening, returning to the app or tapping refresh."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "По кнопке обновления."
+            "value": "Проверка при открытии, возврате или нажатии кнопки обновления."
           }
         }
       }
@@ -2564,6 +2768,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "Показана последняя сохранённая цена."
+          }
+        }
+      }
+    },
+    "quote.skew": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Prices received over 5 seconds apart"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Цены получены с разницей более 5 секунд"
           }
         }
       }
@@ -2761,13 +2982,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Last check"
+            "value": "Last attempt"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Последняя проверка"
+            "value": "Последняя попытка"
           }
         }
       }
@@ -2795,13 +3016,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Manual"
+            "value": "No timer"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Вручную"
+            "value": "Без таймера"
           }
         }
       }
@@ -2819,6 +3040,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "Цены ещё не загружены"
+          }
+        }
+      }
+    },
+    "refresh.progress": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kraken batches %@ of %@"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Пакеты Kraken %@ из %@"
           }
         }
       }
@@ -2955,6 +3193,40 @@
           "stringUnit": {
             "state": "translated",
             "value": "Свой интервал"
+          }
+        }
+      }
+    },
+    "settings.discard": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Discard interval changes"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Отменить изменение интервала"
+          }
+        }
+      }
+    },
+    "settings.discardQuestion": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Close without saving the interval?"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Закрыть без сохранения интервала?"
           }
         }
       }
@@ -3373,13 +3645,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "The interval applies to Kraken while the app is open. VWCE uses a separate 30-minute interval. Off disables automatic checks for both sources."
+            "value": "Off stops periodic checks for both sources. Opening or returning to the app still checks prices. The interval applies to Kraken in the foreground. Yahoo checks are normally at least 30 minutes apart."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Интервал в секундах применяется к Kraken, пока приложение открыто. У VWCE свой интервал — 30 минут. «Выключено» отключает автоматические проверки обоих источников."
+            "value": "Отключение таймера останавливает периодические запросы к обоим источникам. При открытии и возврате приложение проверяет цены. Интервал Kraken действует в открытом приложении. Между проверками Yahoo обычно проходит не менее 30 минут."
           }
         }
       }
@@ -3390,13 +3662,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Off"
+            "value": "No periodic checks"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Выключено"
+            "value": "Без периодических проверок"
           }
         }
       }
@@ -3605,6 +3877,40 @@
         }
       }
     },
+    "storage.busy": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Shared storage is busy. Retry shortly."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Общее хранилище занято. Повторите попытку чуть позже."
+          }
+        }
+      }
+    },
+    "storage.invalid": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The saved watchlist is damaged. Retry reading it or restore a verified copy if available."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Сохранённый список повреждён. Повторите чтение или восстановите проверенную копию, если она доступна."
+          }
+        }
+      }
+    },
     "storage.openFailure": {
       "extractionState": "manual",
       "localizations": {
@@ -3618,6 +3924,57 @@
           "stringUnit": {
             "state": "translated",
             "value": "Не удалось открыть данные приложения и виджета."
+          }
+        }
+      }
+    },
+    "storage.restore": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Restore saved copy"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Восстановить копию"
+          }
+        }
+      }
+    },
+    "storage.restoreDetail": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The damaged file will be preserved. Changes made after the backup may be missing."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Повреждённый файл сохранится. Более поздние изменения могут отсутствовать в копии."
+          }
+        }
+      }
+    },
+    "storage.restoreQuestion": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Restore the last readable watchlist?"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Восстановить последнюю доступную копию списка?"
           }
         }
       }
@@ -3673,6 +4030,23 @@
         }
       }
     },
+    "widget.busy": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Busy"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Занято"
+          }
+        }
+      }
+    },
     "widget.calculatedSuffix": {
       "extractionState": "manual",
       "localizations": {
@@ -3713,13 +4087,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Checked %@"
+            "value": "Received %@"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Проверено %@"
+            "value": "Получено %@"
           }
         }
       }
@@ -3764,13 +4138,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Earliest check among displayed prices: %@"
+            "value": "Earliest receipt among visible prices %@"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Самая ранняя проверка среди полученных цен: %@"
+            "value": "Самая ранняя из показанных цен получена %@"
           }
         }
       }

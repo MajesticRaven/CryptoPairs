@@ -8,6 +8,7 @@ struct PairDetailView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var editorPair: TrackedPair?
+    @Binding var editing: Bool
     let pair: TrackedPair
 
     private var currentPair: TrackedPair {
@@ -21,20 +22,24 @@ struct PairDetailView: View {
         let markets = route?.marketIDs.compactMap { prices.history.markets[$0] } ?? []
         let history = PriceHistory(route: route, cache: prices.history, quote: quote)
         let historyError = markets.compactMap(\.error).first
+        let dates = PricePresentation.dates(now: history.referenceDate, latest: history.points.last?.date, marketAt: quote?.marketAt)
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    priceHeader
-                    if currentPair.isYahooMarket {
-                        etfInformation
-                    } else {
-                        historyChart(history, error: historyError)
+                TimelineView(.explicit(dates)) { context in
+                    let current = PriceHistory(route: route, cache: prices.history, quote: quote, now: context.date)
+                    VStack(alignment: .leading, spacing: 16) {
+                        priceHeader(now: context.date)
+                        if currentPair.isYahooMarket {
+                            etfInformation
+                        } else {
+                            historyChart(current, error: historyError)
+                        }
+                        if let quote {
+                            PriceCalculator(pair: currentPair, quote: quote)
+                                .id(currentPair)
+                        }
+                        details(history: current, markets: markets, error: historyError)
                     }
-                    if let quote {
-                        PriceCalculator(pair: currentPair, quote: quote)
-                            .id(currentPair)
-                    }
-                    details(history: history, markets: markets, error: historyError)
                 }
                 .padding(16)
             }
@@ -50,6 +55,7 @@ struct PairDetailView: View {
                 }
             }
             .scrollDismissesKeyboard(.interactively)
+            .onChange(of: editorPair) { _, pair in editing = pair != nil }
             .sheet(item: $editorPair) { PairEditorView(pair: $0) }
             .task(id: prices.isActive ? currentPair : nil) {
                 if prices.isActive && !currentPair.isYahooMarket {
@@ -59,7 +65,7 @@ struct PairDetailView: View {
         }
     }
 
-    private var priceHeader: some View {
+    private func priceHeader(now: Date) -> some View {
         VStack(alignment: .leading, spacing: 18) {
             VStack(alignment: .leading, spacing: 10) {
                 Text(currentPair.isYahooMarket ? tr("quote.etfPriceHeading") : tr("quote.priceHeading", currentPair.base))
@@ -90,6 +96,10 @@ struct PairDetailView: View {
                                 .font(.subheadline)
                         }
                     }
+                    if quote.hasOldMarketPrice(at: now) || quote.hasDelayedLeg {
+                        Label(tr(quote.hasDelayedLeg ? "quote.skew" : "quote.oldMarket"), systemImage: "exclamationmark.triangle")
+                            .font(.footnote).foregroundStyle(.orange)
+                    }
                     movementDescription(quote.movement)
                         .font(.caption)
                         .foregroundStyle(quote.movement.color(in: colorScheme))
@@ -107,14 +117,14 @@ struct PairDetailView: View {
             if currentPair.isYahooMarket {
                 let availableAt = prices.yahooNextRequestAt
                 TimelineView(.explicit([Date.distantPast, availableAt])) { _ in
-                    let waiting = availableAt > Date.now
+                    let waiting = availableAt > Date.now && !prices.yahooBlocked
                     VStack(alignment: .leading, spacing: 18) {
-                        refreshRow(waitingForYahoo: waiting)
+                        refreshRow(waitingForYahoo: waiting && prices.settings.pairs.allSatisfy(\.isYahooMarket))
                         VStack(alignment: .leading, spacing: 4) {
                             Label(tr("quote.nextYahooCheck"), systemImage: "clock")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
-                            Text(waiting ? PriceFormat.time(availableAt, language: tr.language) : tr("quote.availableNow"))
+                            Text(prices.yahooBlocked ? tr("error.yahooBudget") : waiting ? PriceFormat.time(availableAt, language: tr.language) : tr("quote.availableNow"))
                                 .font(.subheadline)
                                 .monospacedDigit()
                             Text(prices.effectiveInterval == 0 ? tr("quote.refreshByTap") : tr("quote.refreshByAppOrWidget"))
@@ -150,6 +160,7 @@ struct PairDetailView: View {
     private func refreshRow(waitingForYahoo: Bool) -> some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 3) {
+                Text(tr("refresh.allPairs")).font(.caption.weight(.medium))
                 Text(currentPair.isYahooMarket ? tr("quote.lastYahooPrice") : tr("quote.lastPriceCheck"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -172,7 +183,7 @@ struct PairDetailView: View {
             .buttonStyle(.bordered)
             .buttonBorderShape(.circle)
             .disabled(prices.isRefreshing || waitingForYahoo)
-            .accessibilityLabel(tr("quote.refresh"))
+            .accessibilityLabel(tr("refresh.allPairs"))
         }
     }
 
@@ -225,6 +236,15 @@ struct PairDetailView: View {
         return VStack(alignment: .leading, spacing: 16) {
             VStack(alignment: .leading, spacing: 8) {
                 Text(tr("chart.past24Hours")).font(.headline)
+                Button(tr("chart.refresh"), systemImage: "arrow.clockwise") {
+                    Task { await prices.refreshChart(for: currentPair) }
+                }
+                .disabled(prices.isRefreshing || prices.catalog?.route(for: currentPair) == nil)
+                if history.hasGaps { Text(tr("chart.gaps")).font(.caption) }
+                if history.isQueued { Text(tr("chart.queued")).font(.caption) }
+                if let latest = history.points.last?.date {
+                    Text(tr("chart.lastPoint", PriceFormat.time(latest, language: tr.language))).font(.caption)
+                }
                 if let change = history.changeText(in: tr.language) {
                     Label("≈ \(change)", systemImage: changeSymbol)
                         .font(.subheadline.weight(.semibold))
@@ -331,13 +351,21 @@ private struct PriceCalculator: View {
                 .accessibilityLabel(tr("calculator.reverse"))
             }
             Divider()
-            if let value = quote.convertedValue(amount: amount, reversed: reverseConversion, language: tr.language) {
+            let quantity = PriceFormat.typedQuantity(amount)
+            if let grouped = PriceFormat.groupedAlternative(amount), let quantity {
+                Text(tr("calculator.interpreted", PriceFormat.value(quantity, language: tr.language)))
+                    .font(.caption)
+                Button(tr("calculator.grouped", PriceFormat.value(grouped, language: tr.language))) {
+                    amount = NSDecimalNumber(decimal: grouped).stringValue
+                }
+            }
+            if let quantity, let value = quote.convertedValue(amount: quantity, reversed: reverseConversion) {
                 Text("≈ \(PriceFormat.value(value, language: tr.language)) \(reverseConversion ? pair.base : pair.quote)")
                     .font(.title2.weight(.semibold))
                     .monospacedDigit()
                     .textSelection(.enabled)
             } else {
-                Text(PriceFormat.quantity(amount, language: tr.language) == nil
+                Text(quantity == nil
                      ? tr("calculator.amountError")
                      : tr("calculator.rangeError"))
                     .font(.footnote)
@@ -410,7 +438,7 @@ private struct DailyPriceChart: View {
         VStack(alignment: .leading, spacing: 10) {
             Group {
                 if let point = selectedPoint {
-                    let date = point.date.formatted(.dateTime.locale(tr.language.locale).day().month().hour().minute())
+                    let date = PriceFormat.time(point.date, language: tr.language)
                     Text("\(date) · \(PriceFormat.value(point.value, language: tr.language)) \(currency)")
                 } else if selectedDate != nil {
                     Text(tr("chart.noPoint"))
@@ -452,9 +480,12 @@ private struct DailyPriceChart: View {
             .chartYScale(domain: priceRange)
             .chartXSelection(value: $selectedDate)
             .chartXAxis {
-                AxisMarks(values: .stride(by: .hour, count: 6)) { _ in
-                    AxisValueLabel(format: .dateTime.hour(.twoDigits(amPM: .omitted)))
-                        .foregroundStyle(Color.secondary)
+                AxisMarks(values: .stride(by: .hour, count: 6)) { tick in
+                    AxisValueLabel {
+                        if let date = tick.as(Date.self) {
+                            Text(PriceFormat.clock(date, seconds: false)).foregroundStyle(Color.secondary)
+                        }
+                    }
                 }
             }
             .chartYAxis {
@@ -462,7 +493,8 @@ private struct DailyPriceChart: View {
                     AxisGridLine().foregroundStyle(.secondary.opacity(0.12))
                     AxisValueLabel {
                         if let value = axisValue.as(Double.self) {
-                            Text(PriceFormat.value(Decimal(value), language: tr.language))
+                            Text(PriceFormat.axisValue(value, step: (priceRange.upperBound - priceRange.lowerBound) / 10,
+                                                       language: tr.language))
                                 .foregroundStyle(.secondary)
                         }
                     }
