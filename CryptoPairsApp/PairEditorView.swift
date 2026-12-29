@@ -20,7 +20,7 @@ struct PairEditorView: View {
             _base = State(initialValue: pair.base)
             _quote = State(initialValue: pair.quote)
         } else {
-            _base = State(initialValue: "ETH")
+            _base = State(initialValue: "")
             _quote = State(initialValue: "USD")
         }
         _isETF = State(initialValue: pair?.isYahooMarket ?? false)
@@ -50,11 +50,11 @@ struct PairEditorView: View {
 
                 Section {
                     VStack(spacing: 8) {
-                        Text(draft.symbol)
+                        Text(draft.base.isEmpty || draft.quote.isEmpty ? tr("editor.currencies") : draft.symbol)
                             .font(.largeTitle.weight(.semibold))
                             .lineLimit(2)
                             .minimumScaleFactor(0.7)
-                        Text(isETF ? "Vanguard FTSE All-World" : tr("editor.priceHeading", base, quote))
+                        Text(isETF ? "Vanguard FTSE All-World" : base.isEmpty || quote.isEmpty ? tr("error.chooseCurrencies") : tr("editor.priceHeading", base, quote))
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }
@@ -92,7 +92,7 @@ struct PairEditorView: View {
                     }
                 }
 
-                if isETF || prices.catalog != nil {
+                if isETF || (prices.catalog != nil && !base.isEmpty && !quote.isEmpty) {
                     validation
                 }
             }
@@ -162,7 +162,7 @@ struct PairEditorView: View {
                 )
             } label: {
                 LabeledContent {
-                    Text(base).fontWeight(.medium)
+                    Text(base.isEmpty ? tr("editor.select") : base).fontWeight(.medium)
                 } label: {
                     Text(tr("editor.baseCurrency"))
                 }
@@ -173,7 +173,7 @@ struct PairEditorView: View {
                 )
             } label: {
                 LabeledContent {
-                    Text(quote).fontWeight(.medium)
+                    Text(quote.isEmpty ? tr("editor.select") : quote).fontWeight(.medium)
                 } label: {
                     Text(tr("editor.quoteCurrency"))
                 }
@@ -198,12 +198,13 @@ private struct CurrencyPickerView: View {
     let assets: [String]
     @Binding var selection: String
     @State private var search = ""
-    private let commonSymbols = ["BTC", "ETH", "NEAR", "SOL", "USD", "EUR", "USDT", "USDC"]
+    private let commonSymbols = ["BTC", "ETH", "ADA", "NEAR", "SOL", "USD", "EUR", "USDT", "USDC"]
 
     private var currencyNames: [String: String] {
         [
             "BTC": tr("currency.bitcoin"),
             "ETH": "Ethereum",
+            "ADA": "Cardano",
             "NEAR": "NEAR Protocol",
             "SOL": "Solana",
             "USD": tr("currency.usd"),
@@ -227,10 +228,7 @@ private struct CurrencyPickerView: View {
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return assets }
         let names = currencyNames
-        return assets.filter {
-            $0.localizedCaseInsensitiveContains(query)
-                || names[$0]?.localizedCaseInsensitiveContains(query) == true
-        }
+        return assets.filter { CurrencySearch.matches($0, name: names[$0], query: query) }
     }
 
     var body: some View {

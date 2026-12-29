@@ -10,6 +10,36 @@ enum AppIdentity {
     static let widgetKind = "CryptoPairsWidget"
 }
 
+enum CurrencySearch {
+    private static let aliases = [
+        "BTC": "Bitcoin Биткоин Биткойн", "ADA": "Cardano Кардано", "ETH": "Ethereum Эфириум Эфир",
+        "NEAR": "NEAR Protocol Нир", "SOL": "Solana Солана", "USD": "US Dollar Доллар США",
+        "EUR": "Euro Евро", "USDT": "Tether Тезер", "USDC": "USD Coin ЮСД Коин"
+    ]
+
+    static func matches(_ symbol: String, name: String? = nil, query: String) -> Bool {
+        symbol.localizedCaseInsensitiveContains(query) ||
+            name?.localizedCaseInsensitiveContains(query) == true ||
+            aliases[symbol]?.localizedCaseInsensitiveContains(query) == true
+    }
+}
+
+enum PairLink {
+    static let list = URL(string: "cryptopairs://pairs")!
+
+    static func url(for id: UUID) -> URL {
+        list.appendingPathComponent(id.uuidString)
+    }
+
+    static func pairID(in url: URL) -> UUID? {
+        let prefix = list.absoluteString + "/"
+        guard url.absoluteString.hasPrefix(prefix) else { return nil }
+        let path = String(url.absoluteString.dropFirst(prefix.count))
+        guard path.utf8.count == 36 else { return nil }
+        return UUID(uuidString: path)
+    }
+}
+
 struct TrackedPair: Codable, Identifiable, Hashable, Sendable {
     var id: UUID
     var base: String
@@ -88,6 +118,8 @@ struct MarketCatalog: Codable, Sendable {
     let markets: [Market]
     let retryAt: Date?
     let unavailableTickerIDs: Set<String>
+    let missingTickerIDs: Set<String>
+    let incomplete: Bool
     private let marketIDs: [CurrencyPair: [String]]
     private let cachedAssets = OSAllocatedUnfairLock<[String]?>(initialState: nil)
 
@@ -96,9 +128,12 @@ struct MarketCatalog: Codable, Sendable {
         let quote: String
     }
 
-    private enum CodingKeys: String, CodingKey { case fetchedAt, markets, retryAt, unavailableTickerIDs }
+    private enum CodingKeys: String, CodingKey { case fetchedAt, markets, retryAt, unavailableTickerIDs, missingTickerIDs, incomplete }
 
-    init(fetchedAt: Date, markets: [Market], retryAt: Date? = nil, unavailableTickerIDs: Set<String> = []) {
+    init(fetchedAt: Date, markets: [Market], retryAt: Date? = nil, unavailableTickerIDs: Set<String> = [],
+         missingTickerIDs: Set<String> = [], incomplete: Bool = false) {
+        self.missingTickerIDs = missingTickerIDs
+        self.incomplete = incomplete
         self.fetchedAt = fetchedAt
         self.markets = markets
         self.retryAt = retryAt
@@ -112,7 +147,9 @@ struct MarketCatalog: Codable, Sendable {
         try self.init(fetchedAt: fields.decode(Date.self, forKey: .fetchedAt),
                       markets: fields.decode([Market].self, forKey: .markets),
                       retryAt: fields.decodeIfPresent(Date.self, forKey: .retryAt),
-                      unavailableTickerIDs: fields.decodeIfPresent(Set<String>.self, forKey: .unavailableTickerIDs) ?? [])
+                      unavailableTickerIDs: fields.decodeIfPresent(Set<String>.self, forKey: .unavailableTickerIDs) ?? [],
+                      missingTickerIDs: fields.decodeIfPresent(Set<String>.self, forKey: .missingTickerIDs) ?? [],
+                      incomplete: fields.decodeIfPresent(Bool.self, forKey: .incomplete) ?? false)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -120,6 +157,8 @@ struct MarketCatalog: Codable, Sendable {
         try fields.encode(fetchedAt, forKey: .fetchedAt)
         try fields.encode(markets, forKey: .markets)
         try fields.encodeIfPresent(retryAt, forKey: .retryAt)
+        if incomplete { try fields.encode(true, forKey: .incomplete) }
+        if !missingTickerIDs.isEmpty { try fields.encode(missingTickerIDs.sorted(), forKey: .missingTickerIDs) }
         if !unavailableTickerIDs.isEmpty {
             try fields.encode(unavailableTickerIDs.sorted(), forKey: .unavailableTickerIDs)
         }
@@ -140,8 +179,9 @@ struct MarketCatalog: Codable, Sendable {
         }
     }
 
-    func withAvailability(unavailable: Set<String>, retryAt: Date?) -> MarketCatalog {
-        MarketCatalog(fetchedAt: fetchedAt, markets: markets, retryAt: retryAt, unavailableTickerIDs: unavailable)
+    func withAvailability(unavailable: Set<String>, retryAt: Date?, missing: Set<String>? = nil) -> MarketCatalog {
+        MarketCatalog(fetchedAt: fetchedAt, markets: markets, retryAt: retryAt, unavailableTickerIDs: unavailable,
+                      missingTickerIDs: missing ?? missingTickerIDs, incomplete: incomplete)
     }
 
     func route(for pair: TrackedPair, includingUnavailable: Bool = false) -> PriceRoute? {
@@ -280,7 +320,9 @@ struct MarketHistory: Codable, Equatable, Sendable {
     var retryAt: Date?
     var error: LocalizedMessage?
 
-    private enum CodingKeys: String, CodingKey { case points, fetchedAt, retryAt, error }
+    var priorityTurnAt: Date?
+
+    private enum CodingKeys: String, CodingKey { case points, fetchedAt, retryAt, error, priorityTurnAt }
 
     init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
@@ -288,6 +330,7 @@ struct MarketHistory: Codable, Equatable, Sendable {
                       fetchedAt: fields.decode(Date.self, forKey: .fetchedAt),
                       retryAt: fields.decodeIfPresent(Date.self, forKey: .retryAt),
                       error: fields.decodeIfPresent(LocalizedMessage.self, forKey: .error))
+        priorityTurnAt = try fields.decodeIfPresent(Date.self, forKey: .priorityTurnAt)
     }
 
     init(points: [HistoryPoint], fetchedAt: Date, retryAt: Date? = nil, error: LocalizedMessage? = nil) {
@@ -299,13 +342,27 @@ struct MarketHistory: Codable, Equatable, Sendable {
 }
 
 struct HistoryCache: Codable, Sendable {
-    private enum CodingKeys: String, CodingKey { case markets }
-    private typealias Series = OSAllocatedUnfairLock<[PriceRoute: [HistoryPoint]]>
-    private var calculated = Series(initialState: [:])
-    var markets: [String: MarketHistory] {
-        // Copies of an old snapshot keep their own derived series.
-        didSet { calculated = Series(initialState: [:]) }
+    private enum CodingKeys: String, CodingKey { case markets, files }
+    var files: [String: UUID]?
+    private struct Series {
+        var order: [PriceRoute] = []
+        var values: [PriceRoute: [HistoryPoint]] = [:]
     }
+
+    private var calculated = OSAllocatedUnfairLock(initialState: Series())
+    var markets: [String: MarketHistory] {
+        didSet {
+            // Detach before invalidating. Earlier snapshots may still be rendering.
+            var retained = calculated.withLock { $0 }
+            retained.order.removeAll { route in
+                route.marketIDs.contains { oldValue[$0]?.points != markets[$0]?.points }
+            }
+            retained.values = retained.values.filter { retained.order.contains($0.key) }
+            calculated = OSAllocatedUnfairLock(initialState: retained)
+        }
+    }
+
+    var cachedRoutes: [PriceRoute] { calculated.withLock { $0.order } }
 
     init(markets: [String: MarketHistory] = [:]) {
         self.markets = markets
@@ -313,11 +370,13 @@ struct HistoryCache: Codable, Sendable {
 
     func points(for route: PriceRoute) -> [HistoryPoint] {
         guard route.isCalculated else { return route.history(from: markets) }
-        if let points = calculated.withLock({ $0[route] }) { return points }
+        if let points = calculated.withLock({ $0.values[route] }) { return points }
         let points = route.history(from: markets)
         calculated.withLock { series in
-            if series.count >= 32, let key = series.keys.first { series.removeValue(forKey: key) }
-            series[route] = points
+            guard series.values[route] == nil else { return }
+            if series.order.count >= 32 { series.values.removeValue(forKey: series.order.removeFirst()) }
+            series.order.append(route)
+            series.values[route] = points
         }
         return points
     }
@@ -330,9 +389,19 @@ struct Quote: Codable, Hashable, Sendable {
     let previousValue: Decimal?
     let marketAt: Date?
     let marketIDs: [String]?
+    let receiptSkew: TimeInterval?
+
+    static let marketGrace: TimeInterval = 4 * 86_400
+
+    func hasOldMarketPrice(at now: Date) -> Bool {
+        marketAt.map { now.timeIntervalSince($0) > Self.marketGrace } ?? false
+    }
+
+    var hasDelayedLeg: Bool { (receiptSkew ?? 0) > 5 }
 
     init(value: Decimal, receivedAt: Date, isCalculated: Bool, previousValue: Decimal? = nil, marketAt: Date? = nil,
-         marketIDs: [String]? = nil) {
+         marketIDs: [String]? = nil, receiptSkew: TimeInterval? = nil) {
+        self.receiptSkew = receiptSkew
         self.value = value
         self.receivedAt = receivedAt
         self.isCalculated = isCalculated
@@ -347,7 +416,12 @@ struct Quote: Codable, Hashable, Sendable {
     }
 
     func convertedValue(amount text: String, reversed: Bool, language: AppLanguage = .english) -> Decimal? {
-        guard let amount = PriceFormat.quantity(text, language: language), value > 0 else { return nil }
+        guard let amount = PriceFormat.quantity(text, language: language) else { return nil }
+        return convertedValue(amount: amount, reversed: reversed)
+    }
+
+    func convertedValue(amount: Decimal, reversed: Bool) -> Decimal? {
+        guard amount >= 0, value > 0 else { return nil }
         let result = reversed ? amount / value : amount * value
         guard !result.isNaN, result >= 0, amount == 0 || result > 0 else { return nil }
         return result
@@ -382,9 +456,15 @@ struct QuoteCache: Codable, Equatable, Sendable {
     var lastAttempt: Date?
     var pairs: [TrackedPair]?
     var vanguardQuote: Quote?
+    var outcomeDates: [String: Date]?
+    var attemptDates: [String: Date]?
 }
 
 enum PriceError: LocalizedError {
+    case storageBusy
+    case invalidSettings
+    case krakenBudget
+    case yahooBudget
     case storageUnavailable
     case refreshBusy
     case catalogUnavailable
@@ -398,6 +478,10 @@ enum PriceError: LocalizedError {
 
     var message: LocalizedMessage {
         switch self {
+        case .storageBusy: return LocalizedMessage("storage.busy")
+        case .invalidSettings: return LocalizedMessage("storage.invalid")
+        case .krakenBudget: return LocalizedMessage("error.krakenBudget")
+        case .yahooBudget: return LocalizedMessage("error.yahooBudget")
         case .storageUnavailable:
             return LocalizedMessage("error.appGroup")
         case .refreshBusy:
@@ -422,23 +506,55 @@ enum PriceFormat {
     private static let numberStyle = Decimal.FormatStyle.number
         .precision(.fractionLength(0...6))
 
-    private static let dateStyle = Date.FormatStyle()
-        .day(.twoDigits).month(.twoDigits).year(.twoDigits)
-        .hour(.twoDigits(amPM: .omitted)).minute(.twoDigits).second(.twoDigits)
+    static func axisValue(_ value: Double, step: Double, language: AppLanguage) -> String {
+        guard step.isFinite, step > 0 else { return Self.value(Decimal(value), language: language) }
+        let digits = min(16, max(0, Int(ceil(-log10(step))) + 1))
+        if digits > 8 || abs(value) >= 1e8 {
+            let significant = min(17, max(3, Int(ceil(log10(max(1, abs(value) / step)))) + 2))
+            return value.formatted(.number.locale(language.locale)
+                .notation(.scientific).precision(.significantDigits(1...significant)))
+        }
+        return value.formatted(.number.locale(language.locale).precision(.fractionLength(0...digits)))
+    }
 
     static func value(_ value: Decimal, language: AppLanguage = .english) -> String {
         let numberStyle = numberStyle.locale(language.locale)
         if value > 0 && value < Decimal(1) / 1_000_000 {
             return value.formatted(numberStyle.notation(.scientific))
         }
+        if value > 0 && value < Decimal(1) / 100 {
+            return value.formatted(numberStyle.precision(.significantDigits(1...7)))
+        }
         let formatted = value.formatted(numberStyle)
         return formatted.count > 24 ? value.formatted(numberStyle.notation(.scientific)) : formatted
+    }
+
+    // A single separator stays decimal through every keystroke. A grouped value
+    // can be selected explicitly in the calculator without changing the paste API.
+    static func typedQuantity(_ text: String) -> Decimal? {
+        let commas = text.filter { $0 == "," }.count
+        return quantity(text, language: commas > 1 ? .english : .russian)
+    }
+
+    static func groupedAlternative(_ text: String) -> Decimal? {
+        guard let grouped = quantity(text), grouped != typedQuantity(text) else { return nil }
+        return grouped
     }
 
     static func quantity(_ text: String, language: AppLanguage = .english) -> Decimal? {
         let raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
         // Accept the thousands separators used by the display formatter and pasted amounts.
         guard raw.utf8.count <= 64 else { return nil }
+        if raw.contains("E") || raw.contains("e") {
+            guard raw.wholeMatch(of: #/[0-9]+(?:[.,][0-9]+)?[Ee][+-]?[0-9]{1,3}/#) != nil else { return nil }
+            let parts = raw.lowercased().split(separator: "e")
+            guard let exponent = Int(parts[1]), (-128...127).contains(exponent),
+                  parts[0].filter(\.isNumber).count <= 28 else { return nil }
+            let number = raw.replacingOccurrences(of: ",", with: ".")
+            guard let amount = Decimal(string: number, locale: Locale(identifier: "en_US_POSIX")),
+                  !amount.isNaN, amount > 0 else { return nil }
+            return amount
+        }
         let normalized: String
         // "0,125" is a decimal amount even on an English screen with a comma keypad.
         if (language == .english || raw.contains(".")),
@@ -461,6 +577,18 @@ enum PriceFormat {
     }
 
     static func time(_ date: Date, language: AppLanguage = .english) -> String {
-        date.formatted(dateStyle.locale(language.locale))
+        let day = date.formatted(.dateTime.locale(language.locale).day(.twoDigits).month(.twoDigits).year())
+        return "\(day) \(clock(date))"
+    }
+
+    static func clock(_ date: Date, seconds: Bool = true) -> String {
+        let style: Date.FormatString = seconds
+            ? "\(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits):\(second: .twoDigits)"
+            : "\(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits)"
+        return date.formatted(.verbatim(style, timeZone: .current, calendar: .current))
+    }
+
+    static func timestamp(_ date: Date, now: Date, language: AppLanguage) -> String {
+        Calendar.current.isDate(date, inSameDayAs: now) ? clock(date) : time(date, language: language)
     }
 }

@@ -13,6 +13,10 @@ struct WidgetPage {
         range = start..<(start + min(capacity, total - start))
     }
 
+    static func controlSize(family: WidgetFamily) -> CGFloat {
+        family == .systemMedium ? 36 : 44
+    }
+
     static func capacity(family: WidgetFamily, textSize: DynamicTypeSize) -> Int {
         if family == .systemMedium {
             if textSize.isAccessibilitySize { return 1 }
@@ -39,7 +43,7 @@ struct WidgetTimelineSchedule {
     let policy: TimelineReloadPolicy
 
     init(now: Date, timestamps: [Date], refreshAvailableAt: Date?, retryStorage: Bool,
-         historyDates: [Date] = [],
+         historyDates: [Date] = [], busyUntil: Date? = nil,
          calendar: Calendar = .current) {
         var entries: Set<Date> = [now]
         if let availableAt = refreshAvailableAt, availableAt > now {
@@ -50,6 +54,12 @@ struct WidgetTimelineSchedule {
         if let day = calendar.dateInterval(of: .day, for: now),
            timestamps.contains(where: { calendar.isDate($0, inSameDayAs: now) }) {
             entries.insert(day.end)
+        }
+        if let busyUntil, busyUntil > now {
+            entries.insert(busyUntil)
+            dates = entries.sorted()
+            policy = .after(min(busyUntil, now.addingTimeInterval(15)))
+            return
         }
         dates = entries.sorted()
         // Protected files may become readable after the first unlock, without an app launch.

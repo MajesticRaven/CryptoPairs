@@ -24,6 +24,22 @@ final class PriceStore: ObservableObject {
     @Published private(set) var isLowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
 
     @Published private(set) var isActive = false
+    @Published private(set) var canRestoreSettings = false
+    @Published private(set) var batchProgress: LocalizedMessage?
+    @Published private(set) var yahooBlocked = false
+    @Published private(set) var krakenBlocked = false
+    @Published private(set) var isOpening = false
+    private var visibleIDs: Set<UUID> = []
+
+    func setVisible(_ pair: TrackedPair, _ visible: Bool) {
+        if visible { visibleIDs.insert(pair.id) }
+        else { visibleIDs.remove(pair.id) }
+    }
+
+    func restoreSettings() {
+        guard canRestoreSettings else { return }
+        loadStorage(updateWidget: true, restore: true)
+    }
 
     private let directory: URL?
     private var persistence: SharedStore?
@@ -71,6 +87,7 @@ final class PriceStore: ObservableObject {
         isActive = active
         guard active else {
             storageTask?.cancel()
+            isOpening = false
             storageTask = nil
             pollingTask?.cancel()
             pollingTask = nil
@@ -117,7 +134,7 @@ final class PriceStore: ObservableObject {
             return
         }
         if case .prices = request, settings.pairs.allSatisfy(\.isYahooMarket),
-           settings.pairs.isEmpty || yahooNextRequestAt > Date() { return }
+           settings.pairs.isEmpty || (!yahooBlocked && yahooNextRequestAt > Date()) { return }
         if let refreshTask, !refreshTask.isCancelled, refreshIncludesKraken || !request.includesKrakenPrices {
             reloadAfterRefresh = reloadAfterRefresh || updateWidget
             return
@@ -130,7 +147,9 @@ final class PriceStore: ObservableObject {
         refreshID = id
         refreshIncludesKraken = request.includesKrakenPrices
         reloadAfterRefresh = updateWidget || reloadAfterRefresh
+        batchProgress = nil
         isRefreshing = true
+        let visible = settings.pairs.filter { visibleIDs.contains($0.id) }
         refreshTask = Task { [weak self] in
             defer { self?.finishRefresh(id) }
             await withTaskCancellationHandler {
@@ -142,11 +161,15 @@ final class PriceStore: ObservableObject {
                 try Task.checkCancellation()
                 guard self?.isActive == true, self?.refreshID == id else { return }
                 self?.needsWidgetReload = true
-                let worker = PriceRefresh(store: persistence) { @MainActor [weak self] saved in
+                let worker = PriceRefresh(store: persistence, onKrakenQuotes: { @MainActor [weak self] saved in
                     // A slow history or ETF request must not delay the first usable prices.
                     guard !Task.isCancelled, self?.isActive == true, self?.refreshID == id else { return }
                     self?.cache = saved
-                }
+                    self?.batchProgress = nil
+                }, onBatch: { @MainActor [weak self] completed, total in
+                    guard !Task.isCancelled, self?.isActive == true, self?.refreshID == id else { return }
+                    self?.batchProgress = LocalizedMessage("refresh.progress", .text(String(completed)), .text(String(total)))
+                }, visiblePairs: visible)
                 switch request {
                 case .prices:
                     try await worker.refresh(updateCatalog: true)
@@ -166,9 +189,10 @@ final class PriceStore: ObservableObject {
                     }
                 }
                 try Task.checkCancellation()
-                let snapshot = try await Task.detached(priority: .utility) {
-                    try persistence.readSnapshot()
-                }.value
+                let read = Task.detached(priority: .utility) { try persistence.readSnapshot() }
+                let snapshot = try await withTaskCancellationHandler {
+                    try await read.value
+                } onCancel: { read.cancel() }
                 try Task.checkCancellation()
                 guard let self, self.isActive, self.refreshID == id else { return }
                 self.apply(snapshot, refreshedKraken: request.includesKrakenPrices)
@@ -183,7 +207,11 @@ final class PriceStore: ObservableObject {
             } catch {
                 guard !Task.isCancelled, let self, self.isActive, self.refreshID == id else { return }
                 self.storageError = LocalizedMessage(storageError: error)
-                self.isReady = false
+                if case PriceError.storageBusy = error {
+                    self.automaticRetryAt = Date().addingTimeInterval(15)
+                } else {
+                    self.isReady = false
+                }
             }
         }
     }
@@ -192,13 +220,20 @@ final class PriceStore: ObservableObject {
         guard refreshID == id else { return }
         isRefreshing = false
         refreshTask = nil
+        batchProgress = nil
         reloadAfterRefresh = false
         if !isActive { reloadWidgetIfNeeded() }
         startPolling()
     }
 
     private func apply(_ snapshot: SharedSnapshot, refreshedKraken: Bool) {
-        if catalog?.fetchedAt != snapshot.catalog?.fetchedAt ||
+        storageError = nil
+        canRestoreSettings = false
+        if yahooBlocked != snapshot.yahooBlocked { yahooBlocked = snapshot.yahooBlocked }
+        if krakenBlocked != snapshot.krakenBlocked { krakenBlocked = snapshot.krakenBlocked }
+        if catalog?.missingTickerIDs != snapshot.catalog?.missingTickerIDs ||
+            catalog?.incomplete != snapshot.catalog?.incomplete ||
+            catalog?.fetchedAt != snapshot.catalog?.fetchedAt ||
             catalog?.retryAt != snapshot.catalog?.retryAt ||
             catalog?.unavailableTickerIDs != snapshot.catalog?.unavailableTickerIDs ||
             catalog?.markets != snapshot.catalog?.markets {
@@ -230,6 +265,13 @@ final class PriceStore: ObservableObject {
         await waitForStorage()
         guard !Task.isCancelled else { return }
         requestRefresh(updateWidget: updateWidget)
+        await refreshTask?.value
+    }
+
+    func refreshChart(for pair: TrackedPair) async {
+        await waitForStorage(andRefresh: true)
+        guard !Task.isCancelled, isReady, isActive, settings.pairs.contains(pair) else { return }
+        startRefresh(.history(pair))
         await refreshTask?.value
     }
 
@@ -347,9 +389,10 @@ final class PriceStore: ObservableObject {
         }
     }
 
-    private func loadStorage(updateWidget: Bool) {
+    private func loadStorage(updateWidget: Bool, restore: Bool = false) {
         guard isActive, storageTask == nil else { return }
         storageError = nil
+        isOpening = true
         let existing = persistence
         let directory = self.directory
         let pendingWrite = settingsWrite
@@ -359,24 +402,43 @@ final class PriceStore: ObservableObject {
                 _ = await pendingWrite?.value
                 await canceledRefresh?.value
                 try Task.checkCancellation()
-                let (store, snapshot) = try await Task.detached(priority: .userInitiated) {
+                let read = Task.detached(priority: .userInitiated) {
                     let store = try existing ?? SharedStore(directory: directory)
+                    if restore { try store.restoreSettings() }
                     return (store, try store.readSnapshot())
-                }.value
+                }
+                let (store, snapshot) = try await withTaskCancellationHandler {
+                    try await read.value
+                } onCancel: { read.cancel() }
                 try Task.checkCancellation()
                 guard let self else { return }
                 self.persistence = store
                 self.settings = snapshot.settings
                 self.apply(snapshot, refreshedKraken: false)
                 self.isReady = true
+                self.isOpening = false
                 self.storageTask = nil
                 self.requestRefresh(updateWidget: updateWidget)
                 self.startPolling()
             } catch {
                 guard !Task.isCancelled, let self else { return }
+                var recoverable = false
+                if case PriceError.invalidSettings = error {
+                    recoverable = await Task.detached {
+                        (try? SharedStore(directory: directory).canRestoreSettings()) ?? false
+                    }.value
+                }
+                guard !Task.isCancelled else { return }
                 self.storageTask = nil
-                self.persistence = nil
-                self.isReady = false
+                self.isOpening = false
+                self.canRestoreSettings = recoverable
+                if case PriceError.storageBusy = error {
+                    self.automaticRetryAt = Date().addingTimeInterval(15)
+                    self.startPolling()
+                } else {
+                    self.persistence = nil
+                    self.isReady = false
+                }
                 self.storageError = LocalizedMessage(storageError: error)
             }
         }
@@ -423,6 +485,7 @@ final class PriceStore: ObservableObject {
                     return pairsChanged ? Result { try persistence.readSnapshot(includeCatalog: false) } : nil
                 }.value
                 settings = committed
+                if storageError == PriceError.storageBusy.message { storageError = nil }
                 if let snapshot {
                     switch snapshot {
                     case .success(let snapshot):
@@ -442,6 +505,7 @@ final class PriceStore: ObservableObject {
                 return nil
             } catch {
                 storageError = LocalizedMessage(storageError: error)
+                if case PriceError.storageBusy = error { return storageError }
                 isReady = false
                 pollingTask?.cancel()
                 return LocalizedMessage(storageError: error)

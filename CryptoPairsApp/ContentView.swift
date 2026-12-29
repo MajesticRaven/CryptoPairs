@@ -4,6 +4,9 @@ struct ContentView: View {
     @Environment(\.translations) private var tr
     @EnvironmentObject private var prices: PriceStore
     @Binding var language: AppLanguage
+    @Binding var pendingURL: URL?
+    @State private var confirmingRestore = false
+    @State private var editingDetail = false
     @State private var detailPair: TrackedPair?
     @State private var showingNewPair = false
     @State private var showingSettings = false
@@ -37,14 +40,33 @@ struct ContentView: View {
                         .disabled(!prices.isReady || prices.isSavingSettings)
                 }
             }
-            .sheet(item: $detailPair) { PairDetailView(pair: $0) }
+            .sheet(item: $detailPair) { PairDetailView(editing: $editingDetail, pair: $0) }
             .sheet(isPresented: $showingNewPair) { PairEditorView(pair: nil) }
             .sheet(isPresented: $showingSettings) { SettingsView(language: $language) }
         }
         .environment(\.editMode, $editMode)
+        .onChange(of: pendingURL, initial: true) { _, _ in resolveLink() }
+        .onChange(of: canNavigate) { _, _ in resolveLink() }
+        .confirmationDialog(tr("storage.restoreQuestion"), isPresented: $confirmingRestore, titleVisibility: .visible) {
+            Button(tr("storage.restore"), role: .destructive) { prices.restoreSettings() }
+            Button(tr("common.cancel"), role: .cancel) {}
+        } message: { Text(tr("storage.restoreDetail")) }
         .onChange(of: prices.settings.pairs.isEmpty) { _, isEmpty in
             if isEmpty { editMode = .inactive }
         }
+    }
+
+    private var canNavigate: Bool {
+        prices.isReady && prices.isActive && !prices.isOpening && !prices.isSavingSettings &&
+            !showingNewPair && !showingSettings && !editingDetail
+    }
+
+    private func resolveLink() {
+        guard canNavigate, let url = pendingURL else { return }
+        pendingURL = nil
+        editMode = .inactive
+        let id = PairLink.pairID(in: url)
+        detailPair = prices.settings.pairs.first { $0.id == id }
     }
 
     private var pairList: some View {
@@ -56,6 +78,17 @@ struct ContentView: View {
                     .listRowSeparator(.hidden)
             }
 
+            if prices.krakenBlocked {
+                Label(tr(PriceError.krakenBudget.message), systemImage: "exclamationmark.triangle")
+                    .font(.footnote).foregroundStyle(.orange)
+            }
+            if prices.yahooBlocked {
+                Label(tr(PriceError.yahooBudget.message), systemImage: "exclamationmark.triangle")
+                    .font(.footnote).foregroundStyle(.orange)
+            }
+            if prices.storageError != nil || prices.krakenBlocked || prices.yahooBlocked {
+                Button(tr("storage.retryRead")) { prices.retryStorage() }
+            }
             if let message = prices.storageError ?? prices.cache.message {
                 Label(tr(message), systemImage: "exclamationmark.triangle")
                     .font(.footnote)
@@ -83,17 +116,24 @@ struct ContentView: View {
                 Button {
                     detailPair = pair
                 } label: {
-                    PairPriceCard(
-                        pair: pair,
-                        quote: quote,
-                        error: prices.cache.errors[pair.id.uuidString],
-                        history: PriceHistory(route: route, cache: prices.history, quote: quote)
-                    )
+                    let history = PriceHistory(route: route, cache: prices.history, quote: quote)
+                    let dates = PricePresentation.dates(now: history.referenceDate, latest: history.points.last?.date, marketAt: quote?.marketAt)
+                    TimelineView(.explicit(dates)) { context in
+                        PairPriceCard(
+                            pair: pair,
+                            quote: quote,
+                            error: prices.cache.errors[pair.id.uuidString],
+                            history: PriceHistory(route: route, cache: prices.history, quote: quote, now: context.date),
+                            nextYahoo: prices.yahooNextRequestAt
+                        )
+                    }
                 }
                 .buttonStyle(.plain)
                 .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
+                .onAppear { prices.setVisible(pair, true) }
+                .onDisappear { prices.setVisible(pair, false) }
                 .deleteDisabled(prices.isSavingSettings)
                 .moveDisabled(prices.isSavingSettings)
             }
@@ -133,7 +173,7 @@ struct ContentView: View {
 
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(prices.isRefreshing ? tr("refresh.loading") : tr("refresh.lastCheck"))
+                    Text(prices.batchProgress.map { tr($0) } ?? (prices.isRefreshing ? tr("refresh.loading") : tr("refresh.lastCheck")))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     if let date = prices.cache.lastAttempt {
@@ -150,7 +190,7 @@ struct ContentView: View {
                 if prices.settings.pairs.allSatisfy(\.isYahooMarket) {
                     let availableAt = prices.yahooNextRequestAt
                     TimelineView(.explicit([Date.distantPast, availableAt])) { _ in
-                        if availableAt > Date.now && !prices.isRefreshing {
+                        if availableAt > Date.now && !prices.isRefreshing && !prices.yahooBlocked {
                             Label(tr("widget.yahooAvailable", PriceFormat.time(availableAt, language: tr.language)),
                                   systemImage: "hourglass")
                                 .font(.caption)
@@ -225,6 +265,9 @@ struct ContentView: View {
         } description: {
             Text(prices.storageError.map { tr($0) } ?? tr("storage.openFailure"))
         } actions: {
+            if prices.canRestoreSettings {
+                Button(tr("storage.restore")) { confirmingRestore = true }
+            }
             Button(tr("common.retry")) { prices.retryStorage() }
                 .buttonStyle(.borderedProminent)
         }
@@ -239,6 +282,13 @@ private struct PairPriceCard: View {
     let quote: Quote?
     let error: LocalizedMessage?
     let history: PriceHistory
+    let nextYahoo: Date
+
+    private var warning: String? {
+        if quote?.hasOldMarketPrice(at: history.referenceDate) == true { return tr("quote.oldMarket") }
+        if quote?.hasDelayedLeg == true { return tr("quote.skew") }
+        return nil
+    }
 
     private var movement: PriceMovement { quote?.movement ?? .unknown }
     private var priceColor: Color { movement.color(in: colorScheme) }
@@ -301,10 +351,21 @@ private struct PairPriceCard: View {
             } else {
                 HStack(alignment: .center, spacing: 16) {
                     price.frame(maxWidth: .infinity, alignment: .leading)
-                    if !pair.isYahooMarket { chart.frame(width: 100, height: 52) }
+                    if !pair.isYahooMarket { chart.frame(width: 100, height: history.hasGaps ? 84 : 52) }
                 }
             }
 
+            if let latest = history.points.last?.date {
+                Text(tr("chart.lastPoint", PriceFormat.timestamp(latest, now: history.referenceDate, language: tr.language)))
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
+            if let warning { Text(warning).font(.caption).foregroundStyle(.orange) }
+            if let error, pair.isYahooMarket {
+                Text(tr(error)).font(.caption).foregroundStyle(.orange)
+                if nextYahoo > history.referenceDate && nextYahoo < .distantFuture {
+                    Text(tr("widget.yahooAvailable", PriceFormat.time(nextYahoo, language: tr.language))).font(.caption)
+                }
+            }
             ViewThatFits(in: .horizontal) {
                 HStack {
                     timestamp
@@ -359,8 +420,10 @@ private struct PairPriceCard: View {
 
     private var chart: some View {
         VStack(alignment: .trailing, spacing: 5) {
-            if history.points.count >= 2 {
+            if !history.points.isEmpty {
+                if history.hasGaps { Text(tr("chart.gaps")).font(.caption2) }
                 PriceSparkline(points: history.points, referenceDate: history.referenceDate)
+                    .frame(minHeight: 16)
                 if let change = history.changeText(in: tr.language) {
                     HStack(spacing: 3) {
                         Text("≈ \(change)").foregroundStyle(historyColor)
@@ -378,7 +441,7 @@ private struct PairPriceCard: View {
                 Image(systemName: "chart.xyaxis.line")
                     .font(.title3)
                     .foregroundStyle(assetColor.opacity(0.6))
-                Text(tr("chart.noHistory"))
+                Text(tr(history.isQueued ? "chart.queued" : "chart.noHistory"))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -388,15 +451,11 @@ private struct PairPriceCard: View {
     private var timestamp: some View {
         HStack(spacing: 4) {
             Image(systemName: "clock")
-            if pair.isYahooMarket, quote != nil {
-                Text(quote?.marketAt == nil ? tr("quote.checked") : tr("quote.timestamp"))
+            if quote != nil {
+                Text(pair.isYahooMarket && quote?.marketAt != nil ? tr("quote.timestamp") : tr("quote.checked"))
             }
             if let date = pair.isYahooMarket ? quote?.marketAt ?? quote?.receivedAt : quote?.receivedAt {
-                if Calendar.current.isDateInToday(date) {
-                    Text(date, format: .dateTime.hour(.defaultDigits(amPM: .omitted)).minute().second())
-                } else {
-                    Text(PriceFormat.time(date, language: tr.language))
-                }
+                Text(PriceFormat.timestamp(date, now: history.referenceDate, language: tr.language))
             } else {
                 Text(tr("quote.notReceived"))
             }
@@ -438,7 +497,18 @@ private struct PairPriceCard: View {
         if !pair.isYahooMarket, let change = history.changeText(in: tr.language) {
             label += tr("accessibility.changeSentence", change) + " "
         }
-        if let error { label += tr(error) }
+        if let warning { label += warning + ". " }
+        if history.hasGaps { label += tr("chart.gaps") + ". " }
+        if history.isQueued { label += tr("chart.queued") + ". " }
+        if let latest = history.points.last?.date {
+            label += tr("chart.lastPoint", PriceFormat.time(latest, language: tr.language)) + ". "
+        }
+        if let error {
+            label += tr(error)
+            if pair.isYahooMarket && nextYahoo > history.referenceDate && nextYahoo < .distantFuture {
+                label += " " + tr("widget.yahooAvailable", PriceFormat.time(nextYahoo, language: tr.language))
+            }
+        }
         return label
     }
 }

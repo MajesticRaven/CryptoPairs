@@ -98,19 +98,32 @@ struct KrakenAPI {
         }
     }
 
-    func fetchCatalog() async throws -> MarketCatalog {
+    func fetchCatalog(preserving previous: MarketCatalog? = nil) async throws -> MarketCatalog {
         let markets: [String: Row<CatalogMarket>] = try await request(
             endpoint: "AssetPairs",
             query: [URLQueryItem(name: "aclass_base", value: "currency")]
         )
-        let active = markets.compactMap { id, row -> Market? in
-            guard let market = row.value, market.status == "online", !id.isEmpty,
+        var active: [Market] = []
+        var invalid: Set<String> = []
+        for (id, row) in markets {
+            guard let market = row.value, !id.isEmpty, !market.status.isEmpty,
                   !market.base.isEmpty, !market.quote.isEmpty, market.base != market.quote,
-                  !market.altname.isEmpty, !market.altname.contains(",") else { return nil }
-            return Market(id: id, base: market.base, quote: market.quote, requestName: market.altname)
-        }.sorted { $0.id < $1.id }
+                  !market.altname.isEmpty, !market.altname.contains(",") else {
+                invalid.insert(id)
+                continue
+            }
+            if market.status == "online" {
+                active.append(Market(id: id, base: market.base, quote: market.quote, requestName: market.altname))
+            }
+        }
         guard !active.isEmpty else { throw PriceError.invalidResponse }
-        return MarketCatalog(fetchedAt: Date(), markets: active)
+        if let previous { active += previous.markets.filter { invalid.contains($0.id) } }
+        let ids = Set(active.map(\.id))
+        let unavailable = previous?.unavailableTickerIDs.intersection(ids) ?? []
+        let retry = invalid.isEmpty ? (unavailable.isEmpty ? nil : previous?.retryAt) : Date().addingTimeInterval(120)
+        return MarketCatalog(fetchedAt: Date(), markets: active.sorted { $0.id < $1.id }, retryAt: retry,
+                             unavailableTickerIDs: unavailable, missingTickerIDs: previous?.missingTickerIDs.intersection(ids) ?? [],
+                             incomplete: !invalid.isEmpty)
     }
 
     func fetchPrices(markets: [Market], allMarkets: Bool = false) async throws -> [String: Decimal] {
@@ -156,7 +169,7 @@ struct KrakenAPI {
             let date = candle.openedAt.addingTimeInterval(300)
             return date <= fetchedAt ? HistoryPoint(date: date, value: candle.close) : nil
         }
-        guard !closed.isEmpty else {
+        guard closed.contains(where: { $0.date >= fetchedAt.addingTimeInterval(-86_400) }) else {
             throw PriceError.provider(LocalizedMessage("error.krakenNoCloses"))
         }
         var closes: [Date: Decimal] = [:]
