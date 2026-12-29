@@ -13,10 +13,26 @@ extension PriceMovement {
     }
 }
 
+enum ChartCoverage: Equatable {
+    case none, partial, full
+
+    static func visible(_ crypto: [PriceHistory]) -> Self {
+        guard crypto.contains(where: { !$0.points.isEmpty }) else { return .none }
+        return crypto.allSatisfy { $0.isComplete && $0.isContinuous } ? .full : .partial
+    }
+}
+
 struct PriceHistory {
     let points: [HistoryPoint]
     let referenceDate: Date
     let isComplete: Bool
+    var isQueued = false
+
+    var isContinuous: Bool {
+        points.count > 1 && zip(points, points.dropFirst()).allSatisfy { $1.date.timeIntervalSince($0.date) <= 600 }
+    }
+
+    var hasGaps: Bool { points.count > 1 && !isContinuous }
 
     init(route: PriceRoute?, cache: HistoryCache, quote: Quote?, now: Date = Date()) {
         let currentQuote = route.flatMap { route in
@@ -24,6 +40,7 @@ struct PriceHistory {
         }
         // MarketHistory normalizes closes on input. Inversion and timestamp joins preserve that order.
         self.init(ordered: route.map(cache.points(for:)) ?? [], quote: currentQuote, now: now)
+        isQueued = route?.marketIDs.contains { cache.markets[$0]?.shouldRefresh(at: now) ?? true } == true
     }
 
     init(points: [HistoryPoint], quote: Quote?, now: Date = Date()) {
@@ -31,7 +48,9 @@ struct PriceHistory {
     }
 
     func aged(to date: Date) -> PriceHistory {
-        PriceHistory(ordered: points, quote: nil, now: date)
+        var updated = PriceHistory(ordered: points, quote: nil, now: date)
+        updated.isQueued = isQueued
+        return updated
     }
 
     private init(ordered points: [HistoryPoint], quote: Quote?, now: Date) {
@@ -106,6 +125,26 @@ struct PriceHistory {
     }
 }
 
+// Presentation-only dates. Updating the chart never starts a provider task.
+enum PricePresentation {
+    static func dates(now: Date, latest: Date?, marketAt: Date?, calendar: Calendar = .current) -> [Date] {
+        var dates: Set<Date> = [now]
+        if let midnight = calendar.dateInterval(of: .day, for: now)?.end { dates.insert(midnight) }
+        if let marketAt { dates.insert(marketAt.addingTimeInterval(Quote.marketGrace + 1)) }
+        if let latest {
+            dates.insert(latest.addingTimeInterval(601))
+            dates.insert(latest.addingTimeInterval(86_401))
+            // Advance the plotted window even with polling switched off.
+            var date = now.addingTimeInterval(300)
+            while date < min(latest, now).addingTimeInterval(86_400) {
+                dates.insert(date)
+                date.addTimeInterval(300)
+            }
+        }
+        return dates.filter { $0 >= now }.sorted()
+    }
+}
+
 struct PriceSparkline: View {
     @Environment(\.colorScheme) private var colorScheme
     let points: [HistoryPoint]
@@ -118,7 +157,7 @@ struct PriceSparkline: View {
 
     var body: some View {
         GeometryReader { geometry in
-            if points.count > 1 {
+            if !points.isEmpty {
                 Path { path in
                     var low = points[0].value
                     var high = low
@@ -135,8 +174,12 @@ struct PriceSparkline: View {
                             x: min(1, max(0, x)) * geometry.size.width,
                             y: 2 + (1 - fraction) * max(0, geometry.size.height - 4)
                         )
-                        if index == 0 || point.date.timeIntervalSince(points[index - 1].date) > 600 { path.move(to: position) }
-                        else { path.addLine(to: position) }
+                        if index == 0 || point.date.timeIntervalSince(points[index - 1].date) > 600 {
+                            path.move(to: position)
+                            if index + 1 == points.count || points[index + 1].date.timeIntervalSince(point.date) > 600 {
+                                path.addLine(to: CGPoint(x: position.x + 0.5, y: position.y))
+                            }
+                        } else { path.addLine(to: position) }
                     }
                 }
                 .stroke(color, style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))

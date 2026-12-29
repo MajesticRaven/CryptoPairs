@@ -4,6 +4,7 @@ import WidgetKit
 @main
 @MainActor
 struct CryptoPairsApp: App {
+    @State private var pendingURL: URL?
     @StateObject private var prices = PriceStore()
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage(AppLanguage.preferenceKey, store: AppLanguage.preferences)
@@ -11,7 +12,8 @@ struct CryptoPairsApp: App {
 
     var body: some Scene {
         WindowGroup {
-            ContentView(language: $language)
+            ContentView(language: $language, pendingURL: $pendingURL)
+                .onOpenURL { pendingURL = $0 }
                 .environmentObject(prices)
                 .environment(\.locale, language.locale)
                 .environment(\.translations, Translations(language: language))
